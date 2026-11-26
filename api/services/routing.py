@@ -81,11 +81,11 @@ class RiskAwareRouter:
     def compute_dynamic_edge_hazards(
         self,
         hotspots: List[Dict[str, Any]],
-        corridor_radius_km: float = 12.0
+        corridor_radius_km: float = 5.0
     ) -> Dict[str, float]:
         """
         Computes per-edge hazard scores by combining static base_hazard with proximity
-        and Fire Radiative Power (FRP) of active satellite hotspots along each corridor.
+        and Fire Radiative Power (FRP) of active satellite hotspots within 5 km of the road.
         """
         dynamic: Dict[str, float] = {}
         for edge in self.edges_list:
@@ -97,7 +97,8 @@ class RiskAwareRouter:
                 dynamic[edge_id] = round(base_h, 3)
                 continue
 
-            fire_pressure = 0.0
+            peak_pressure = 0.0
+            nearby_count = 0
             for h in hotspots:
                 dist = _point_to_segment_km(
                     h["lat"], h["lon"],
@@ -105,11 +106,13 @@ class RiskAwareRouter:
                     v_node["lat"], v_node["lon"]
                 )
                 if dist <= corridor_radius_km:
+                    nearby_count += 1
                     proximity_weight = 1.0 - (dist / corridor_radius_km)
-                    frp_factor = min(1.0, math.sqrt(max(0.5, float(h.get("frp", 2.0)))) / 10.0)
-                    fire_pressure += proximity_weight * (0.25 + 0.55 * frp_factor)
+                    frp_factor = min(1.0, math.sqrt(max(0.5, float(h.get("frp", 2.0)))) / 12.0)
+                    peak_pressure = max(peak_pressure, proximity_weight * (0.25 + 0.45 * frp_factor))
 
-            combined = min(0.98, max(base_h, base_h + min(0.75, fire_pressure * 0.45)))
+            density_boost = min(0.25, nearby_count * 0.03)
+            combined = min(0.98, max(base_h, base_h + peak_pressure * 0.65 + density_boost))
             dynamic[edge_id] = round(combined, 3)
         return dynamic
 
@@ -287,11 +290,12 @@ class RiskAwareRouter:
         lon: Optional[float] = None,
         blocked_edges: Optional[List[str]] = None,
         dynamic_hazards: Optional[Dict[str, float]] = None,
-        top_k: int = 3
+        top_k: int = 6
     ) -> Dict[str, Any]:
         """
         Snaps GPS coordinates (if provided) to the nearest road node and ranks
-        the top reachable designated safe shelters by safety, ETA, and capacity.
+        reachable designated safe shelters by cumulative risk-weighted travel cost,
+        so nearby safe shelters are preferred over cross-state detours.
         """
         snapped_distance_km = 0.0
         if source_id is None:
@@ -314,6 +318,7 @@ class RiskAwareRouter:
                 continue
 
             safest_nodes = nx.shortest_path(G, source=source_id, target=target_id, weight="weight")
+            risk_cost = nx.path_weight(G, safest_nodes, weight="weight")
             summary = self._summarize_path(G, safest_nodes, f"Evacuation to {shelter['name']}")
             ranked.append({
                 "shelter_id": shelter["id"],
@@ -321,6 +326,7 @@ class RiskAwareRouter:
                 "name": shelter["name"],
                 "type": shelter["type"],
                 "capacity": shelter["capacity"],
+                "risk_cost": round(risk_cost, 2),
                 "average_hazard": summary["average_hazard"],
                 "total_distance_km": summary["total_distance_km"],
                 "estimated_travel_minutes": summary["estimated_travel_minutes"],
@@ -330,7 +336,7 @@ class RiskAwareRouter:
                 "route": summary
             })
 
-        ranked.sort(key=lambda item: (item["average_hazard"], item["estimated_travel_minutes"], -item["capacity"]))
+        ranked.sort(key=lambda item: (item["risk_cost"], item["estimated_travel_minutes"], -item["capacity"]))
 
         return {
             "success": len(ranked) > 0,

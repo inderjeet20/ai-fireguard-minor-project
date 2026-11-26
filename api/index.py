@@ -366,7 +366,7 @@ async def evacuate_auto(req: AutoEvacuateRequest):
             lon=lon,
             blocked_edges=req.blocked_edges,
             dynamic_hazards=dynamic_hazards,
-            top_k=3
+            top_k=6
         )
         if not triage.get("success", False):
             return JSONResponse(status_code=400, content=triage)

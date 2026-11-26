@@ -45,9 +45,9 @@ def test_evacuate_nearest_shelter_triage():
     assert data["success"] is True
     assert data["source_node"]["id"] == "RAMNAGAR"
     assert 1 <= len(data["shelters"]) <= 3
-    # Verify ranked by ascending average_hazard
-    hazards = [s["average_hazard"] for s in data["shelters"]]
-    assert hazards == sorted(hazards)
+    # Verify ranked by ascending cumulative risk_cost
+    risk_costs = [s["risk_cost"] for s in data["shelters"]]
+    assert risk_costs == sorted(risk_costs)
 
 
 def test_dynamic_hazard_boost_from_hotspot():
