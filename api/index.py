@@ -73,6 +73,16 @@ class NearestShelterRequest(BaseModel):
     use_live_hotspots: Optional[bool] = Field(default=True, description="Augment edge hazards with live NASA FIRMS hotspots")
 
 
+class AutoEvacuateRequest(BaseModel):
+    query: Optional[str] = Field(default=None, description="Any location name or 'lat, lon' in Uttarakhand")
+    source_id: Optional[str] = Field(default=None, description="Optional starting node ID")
+    lat: Optional[float] = Field(default=None, description="User latitude")
+    lon: Optional[float] = Field(default=None, description="User longitude")
+    target_id: Optional[str] = Field(default=None, description="Optional override shelter node ID")
+    blocked_edges: Optional[List[str]] = Field(default=[], description="List of blocked edge IDs")
+    use_live_hotspots: Optional[bool] = Field(default=True, description="Augment edge hazards with live NASA FIRMS hotspots")
+
+
 @_fastapi_app.get("/")
 async def root():
     """Serves the main dashboard page."""
@@ -226,6 +236,178 @@ async def evacuate_nearest(req: NearestShelterRequest):
         raise HTTPException(status_code=400, detail=str(ve))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Shelter triage failure: {str(e)}")
+
+
+def _resolve_uttarakhand_location(query: str) -> Optional[dict]:
+    """Resolves a coordinate string, local hub name, or any Uttarakhand place via Nominatim."""
+    q = (query or "").strip()
+    if not q:
+        return None
+
+    # 1. Direct "lat, lon" coordinate input
+    if "," in q:
+        parts = [p.strip() for p in q.split(",")]
+        if len(parts) == 2:
+            try:
+                lat, lon = float(parts[0]), float(parts[1])
+                if 28.0 <= lat <= 32.0 and 77.0 <= lon <= 82.0:
+                    return {
+                        "name": f"{lat:.4f}, {lon:.4f}",
+                        "lat": lat,
+                        "lon": lon,
+                        "source": "coordinates",
+                        "matched_node_id": None
+                    }
+            except ValueError:
+                pass
+
+    # 2. Match against local Uttarakhand road network nodes
+    q_lower = q.lower()
+    for node in router_service.nodes_dict.values():
+        if q_lower == node["name"].lower() or q_lower == node["id"].lower():
+            return {
+                "name": node["name"],
+                "lat": node["lat"],
+                "lon": node["lon"],
+                "source": "network_hub",
+                "matched_node_id": node["id"]
+            }
+    for node in router_service.nodes_dict.values():
+        if q_lower in node["name"].lower():
+            return {
+                "name": node["name"],
+                "lat": node["lat"],
+                "lon": node["lon"],
+                "source": "network_hub",
+                "matched_node_id": node["id"]
+            }
+
+    # 3. Geocode any place in Uttarakhand via OpenStreetMap Nominatim
+    try:
+        resp = requests.get(
+            "https://nominatim.openstreetmap.org/search",
+            params={
+                "q": f"{q}, Uttarakhand, India",
+                "format": "json",
+                "limit": 1,
+                "countrycodes": "in",
+                "viewbox": "77.5,31.5,81.1,28.7",
+                "bounded": 1
+            },
+            headers={"User-Agent": "AIFireGuard/1.0"},
+            timeout=5.0
+        )
+        if resp.status_code == 200:
+            items = resp.json()
+            if items:
+                item = items[0]
+                return {
+                    "name": item.get("display_name", q).split(",")[0].strip(),
+                    "lat": float(item["lat"]),
+                    "lon": float(item["lon"]),
+                    "source": "nominatim_uk",
+                    "matched_node_id": None
+                }
+    except Exception:
+        pass
+
+    return None
+
+
+@_fastapi_app.get("/api/geocode")
+async def geocode_location(q: str = Query(..., min_length=2, description="Location in Uttarakhand")):
+    """Resolves any town, village, landmark, or coordinate in Uttarakhand."""
+    loc = _resolve_uttarakhand_location(q)
+    if not loc:
+        return JSONResponse(
+            status_code=404,
+            content={"success": False, "error": f"Could not find '{q}' in Uttarakhand. Try another town or click on the map."}
+        )
+    nearest_node, dist_km = router_service.find_nearest_node(loc["lat"], loc["lon"])
+    return {
+        "success": True,
+        "location": loc,
+        "nearest_hub": nearest_node,
+        "snapped_distance_km": dist_km
+    }
+
+
+@_fastapi_app.post("/api/evacuate-auto")
+async def evacuate_auto(req: AutoEvacuateRequest):
+    """
+    Single-input automatic evacuation:
+    Accepts any Uttarakhand location (query, lat/lon, or source_id), automatically
+    picks the safest reachable shelter, and returns the safest path + alternatives.
+    """
+    try:
+        user_location = None
+        source_id = req.source_id
+        lat = req.lat
+        lon = req.lon
+
+        if req.query:
+            resolved = _resolve_uttarakhand_location(req.query)
+            if not resolved:
+                return JSONResponse(
+                    status_code=404,
+                    content={"success": False, "error": f"Location '{req.query}' not found in Uttarakhand. Try another name or click the map."}
+                )
+            user_location = resolved
+            if resolved.get("matched_node_id"):
+                source_id = resolved["matched_node_id"]
+            else:
+                lat = resolved["lat"]
+                lon = resolved["lon"]
+
+        dynamic_hazards = _get_dynamic_hazards_if_requested(bool(req.use_live_hotspots))
+        triage = router_service.find_safest_shelters(
+            source_id=source_id,
+            lat=lat,
+            lon=lon,
+            blocked_edges=req.blocked_edges,
+            dynamic_hazards=dynamic_hazards,
+            top_k=3
+        )
+        if not triage.get("success", False):
+            return JSONResponse(status_code=400, content=triage)
+
+        chosen_shelter = triage["shelters"][0]
+        if req.target_id:
+            matching = next((s for s in triage["shelters"] if s["target_node_id"] == req.target_id), None)
+            if matching:
+                chosen_shelter = matching
+
+        comparison_route = router_service.compute_evacuation_routes(
+            source_id=triage["source_node"]["id"],
+            target_id=chosen_shelter["target_node_id"],
+            blocked_edges=req.blocked_edges,
+            dynamic_hazards=dynamic_hazards
+        )
+
+        if user_location is None and lat is not None and lon is not None:
+            user_location = {
+                "name": f"Selected Point ({lat:.3f}, {lon:.3f})",
+                "lat": lat,
+                "lon": lon,
+                "source": "coordinates_or_gps"
+            }
+        elif user_location is None:
+            sn = triage["source_node"]
+            user_location = {"name": sn["name"], "lat": sn["lat"], "lon": sn["lon"], "source": "network_hub"}
+
+        return {
+            "success": True,
+            "user_location": user_location,
+            "nearest_hub": triage["source_node"],
+            "snapped_distance_km": triage["snapped_distance_km"],
+            "selected_shelter": chosen_shelter,
+            "alternatives": triage["shelters"],
+            "route_data": comparison_route
+        }
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Auto evacuation failure: {str(e)}")
 
 
 @_fastapi_app.get("/api/location-risk")

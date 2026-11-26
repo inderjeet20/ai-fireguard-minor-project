@@ -1,6 +1,6 @@
 /**
  * FireGuard — Product-Grade Application Logic
- * Server-configured basemaps · Interactive road network · Live satellite risk · Shelter triage
+ * Single-Location Auto-Evacuation · Any-Uttarakhand Geocoding · Live Satellite Risk
  */
 
 const PRESETS = {
@@ -18,6 +18,7 @@ const FALLBACK_TILES = {
 
 const appState = {
   map: null,
+  activeMode: "routing",
   basemaps: { ...FALLBACK_TILES },
   currentTileLayer: null,
   fireLayer: null,
@@ -28,7 +29,9 @@ const appState = {
   shelterLayer: null,
   networkData: null,
   blockedEdges: new Set(),
-  lastRouteData: null,
+  lastAutoPayload: { query: "Rishikesh" },
+  lastAutoResponse: null,
+  selectedTargetOverride: null,
   riskDebounceTimer: null
 };
 
@@ -46,7 +49,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   await Promise.all([loadHotspots(), loadNetwork()]);
   applyUrlParams();
-  await calculateRoute();
+  await calculateAutoEvacuation();
   evaluateRisk();
   fetchTestResults();
 });
@@ -101,8 +104,19 @@ function initMap() {
     appState.map.setView(center, 8, { animate: true });
   });
 
-  // Click anywhere on map to inspect live weather & fire risk
-  appState.map.on("click", e => inspectLocationRisk(e.latlng.lat, e.latlng.lng));
+  // Click anywhere on Uttarakhand map:
+  // - In Evacuation mode: set your location & auto-compute safest shelter + path
+  // - In Risk Model mode: inspect live weather & fire risk
+  appState.map.on("click", e => {
+    const { lat, lng } = e.latlng;
+    if (appState.activeMode === "routing") {
+      document.getElementById("userLocationInput").value = `${lat.toFixed(4)}, ${lng.toFixed(4)}`;
+      appState.selectedTargetOverride = null;
+      calculateAutoEvacuation({ lat, lon: lng });
+    } else {
+      inspectLocationRisk(lat, lng);
+    }
+  });
 }
 
 function initThemeSwitcher() {
@@ -139,6 +153,7 @@ function initPanelModes() {
 }
 
 function switchPanelMode(mode) {
+  appState.activeMode = mode;
   document.querySelectorAll(".mode-tab").forEach(t => {
     const active = t.dataset.mode === mode;
     t.classList.toggle("active", active);
@@ -219,7 +234,7 @@ async function loadNetwork() {
     const data = await res.json();
     appState.networkData = data;
 
-    populateNodeDropdowns(data.nodes || []);
+    populateLocationSuggestions(data.nodes || []);
     renderRoadNetworkLayer(data);
     renderShelterMarkers(data.shelters || []);
     document.getElementById("activeSheltersCountText").textContent = `${(data.shelters || []).length} Safe Shelters`;
@@ -229,22 +244,10 @@ async function loadNetwork() {
   }
 }
 
-function populateNodeDropdowns(nodes) {
-  const srcSelect = document.getElementById("routeSource");
-  const dstSelect = document.getElementById("routeDestination");
-  const prevSrc = srcSelect.value || "RISHIKESH";
-  const prevDst = dstSelect.value || "SRINAGAR";
-
+function populateLocationSuggestions(nodes) {
+  const datalist = document.getElementById("ukLocationSuggestions");
   const sorted = [...nodes].sort((a, b) => a.name.localeCompare(b.name));
-  const optionsHtml = sorted.map(n =>
-    `<option value="${n.id}">${n.name}${n.is_shelter ? " (Safe Hub)" : ""}</option>`
-  ).join("");
-
-  srcSelect.innerHTML = optionsHtml;
-  dstSelect.innerHTML = optionsHtml;
-
-  srcSelect.value = nodes.some(n => n.id === prevSrc) ? prevSrc : (nodes[0]?.id || "");
-  dstSelect.value = nodes.some(n => n.id === prevDst) ? prevDst : (nodes[1]?.id || "");
+  datalist.innerHTML = sorted.map(n => `<option value="${n.name}">`).join("");
 }
 
 function renderRoadNetworkLayer(data) {
@@ -306,46 +309,54 @@ function renderShelterMarkers(shelters) {
   });
 }
 
-/* ── Routing & Blockage Controls ─────────────────── */
+/* ── Single-Location Auto-Evacuation Controls ────── */
 function initRoutingControls() {
-  document.getElementById("calculateRouteBtn").addEventListener("click", calculateRoute);
-  document.getElementById("retryRouteBtn").addEventListener("click", calculateRoute);
+  const input = document.getElementById("userLocationInput");
 
-  document.getElementById("routeSource").addEventListener("change", calculateRoute);
-  document.getElementById("routeDestination").addEventListener("change", calculateRoute);
+  document.getElementById("calculateRouteBtn").addEventListener("click", () => {
+    appState.selectedTargetOverride = null;
+    calculateAutoEvacuation({ query: input.value.trim() });
+  });
 
-  document.getElementById("swapRouteBtn").addEventListener("click", () => {
-    const src = document.getElementById("routeSource");
-    const dst = document.getElementById("routeDestination");
-    const tmp = src.value;
-    src.value = dst.value;
-    dst.value = tmp;
-    calculateRoute();
+  document.getElementById("retryRouteBtn").addEventListener("click", () => {
+    calculateAutoEvacuation(appState.lastAutoPayload);
+  });
+
+  input.addEventListener("keydown", e => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      appState.selectedTargetOverride = null;
+      calculateAutoEvacuation({ query: input.value.trim() });
+    }
+  });
+
+  input.addEventListener("change", () => {
+    const val = input.value.trim();
+    if (appState.networkData?.nodes.some(n => n.name.toLowerCase() === val.toLowerCase())) {
+      appState.selectedTargetOverride = null;
+      calculateAutoEvacuation({ query: val });
+    }
   });
 
   document.getElementById("liveHotspotWeightToggle").addEventListener("change", async () => {
     await loadNetwork();
-    calculateRoute();
+    calculateAutoEvacuation(appState.lastAutoPayload);
   });
 
   document.getElementById("hotspotDaysSelect").addEventListener("change", async () => {
     await loadHotspots();
     await loadNetwork();
-    calculateRoute();
+    calculateAutoEvacuation(appState.lastAutoPayload);
   });
 
   document.getElementById("clearBlockedBtn").addEventListener("click", () => {
     appState.blockedEdges.clear();
     renderBlockedChips();
     if (appState.networkData) renderRoadNetworkLayer(appState.networkData);
-    calculateRoute();
+    calculateAutoEvacuation(appState.lastAutoPayload);
   });
 
-  document.getElementById("locateEvacuateBtn").addEventListener("click", locateAndTriageShelters);
-  document.getElementById("closeTriageBtn").addEventListener("click", () => {
-    document.getElementById("nearestSheltersCard").style.display = "none";
-  });
-
+  document.getElementById("locateEvacuateBtn").addEventListener("click", locateWithGPS);
   document.getElementById("shareRouteBtn").addEventListener("click", shareRouteLink);
   document.getElementById("copySmsBtn").addEventListener("click", copySmsPlan);
 }
@@ -360,7 +371,7 @@ function toggleBlockedEdge(edgeId, roadName) {
   }
   renderBlockedChips();
   if (appState.networkData) renderRoadNetworkLayer(appState.networkData);
-  calculateRoute();
+  calculateAutoEvacuation(appState.lastAutoPayload);
 }
 
 function renderBlockedChips() {
@@ -379,42 +390,64 @@ function renderBlockedChips() {
   });
 }
 
-async function calculateRoute() {
-  const source = document.getElementById("routeSource").value;
-  const target = document.getElementById("routeDestination").value;
-  if (!source || !target) return;
+function locateWithGPS() {
+  const btn = document.getElementById("locateEvacuateBtn");
+  if (!("geolocation" in navigator)) {
+    showToast("GPS not supported in this browser.");
+    return;
+  }
+  btn.disabled = true;
+  navigator.geolocation.getCurrentPosition(
+    pos => {
+      btn.disabled = false;
+      const { latitude, longitude } = pos.coords;
+      document.getElementById("userLocationInput").value = `${latitude.toFixed(4)}, ${longitude.toFixed(4)}`;
+      appState.selectedTargetOverride = null;
+      calculateAutoEvacuation({ lat: latitude, lon: longitude });
+    },
+    () => {
+      btn.disabled = false;
+      showToast("GPS permission denied or unavailable.");
+    },
+    { timeout: 6000 }
+  );
+}
+
+async function calculateAutoEvacuation(overridePayload = null) {
+  const inputVal = document.getElementById("userLocationInput").value.trim();
+  const locationPayload = overridePayload || (inputVal ? { query: inputVal } : { query: "Rishikesh" });
+  appState.lastAutoPayload = locationPayload;
 
   const btn = document.getElementById("calculateRouteBtn");
   const errBanner = document.getElementById("routeErrorBanner");
   errBanner.style.display = "none";
-  btn.textContent = "Computing...";
+  btn.textContent = "Finding safest path...";
   btn.disabled = true;
 
   try {
     const useLive = document.getElementById("liveHotspotWeightToggle").checked;
-    const res = await fetch("/api/route", {
+    const res = await fetch("/api/evacuate-auto", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        source_id: source,
-        target_id: target,
+        ...locationPayload,
+        target_id: appState.selectedTargetOverride,
         blocked_edges: Array.from(appState.blockedEdges),
-        risk_multiplier: 6.0,
         use_live_hotspots: useLive
       })
     });
     const data = await res.json();
     if (res.ok && data.success) {
-      appState.lastRouteData = data;
-      renderRoute(data);
+      appState.lastAutoResponse = data;
+      renderAutoEvacuation(data);
     } else {
-      showRouteError(data.error || data.detail || "No traversable corridor found.");
+      showRouteError(data.error || data.detail || "No reachable safe shelter found.");
     }
   } catch (err) {
-    console.error("Routing error:", err);
+    console.error("Auto evacuation error:", err);
     showRouteError("Unable to reach routing server. Check connection and retry.");
   } finally {
-    btn.textContent = "Compute Optimal Route";
+    btn.textContent = "Find Safest Path & Shelter";
     btn.disabled = false;
   }
 }
@@ -428,13 +461,23 @@ function showRouteError(message) {
   appState.routeMarkersLayer.clearLayers();
 }
 
-function renderRoute(data) {
+function renderAutoEvacuation(payload) {
   const card = document.getElementById("routeResultsCard");
   card.style.display = "block";
 
+  const shelter = payload.selected_shelter;
+  const data = payload.route_data;
   const s = data.shortest_route;
   const safe = data.safest_route;
   const comp = data.comparison;
+
+  // Auto-selected destination banner
+  document.getElementById("autoDestName").textContent = shelter.name;
+  const snapNote = payload.snapped_distance_km > 0.5
+    ? `From "${payload.user_location.name}" via ${payload.nearest_hub.name} (+${payload.snapped_distance_km} km to road hub)`
+    : `From ${payload.nearest_hub.name}`;
+  document.getElementById("autoDestMeta").textContent =
+    `${snapNote} · Cap ${shelter.capacity.toLocaleString()}`;
 
   document.getElementById("shortestDist").textContent = `${s.total_distance_km} km`;
   document.getElementById("shortestEta").textContent = `~${s.estimated_travel_minutes} min`;
@@ -471,6 +514,27 @@ function renderRoute(data) {
     ${i < safe.path_names.length - 1 ? '<span style="color:#94a3b8;">→</span>' : ""}
   `).join("");
 
+  // Alternative safe shelters pills
+  const alts = payload.alternatives || [];
+  const altWrap = document.getElementById("alternativeSheltersWrap");
+  const altList = document.getElementById("alternativeSheltersList");
+  if (alts.length > 1) {
+    altWrap.style.display = "block";
+    altList.innerHTML = alts.map(a => `
+      <button type="button" class="alt-shelter-pill ${a.target_node_id === shelter.target_node_id ? "active" : ""}" data-target="${a.target_node_id}">
+        ${a.name.split(" ")[0]} · ${a.total_distance_km} km · Haz ${a.average_hazard}
+      </button>
+    `).join("");
+    altList.querySelectorAll(".alt-shelter-pill").forEach(pill => {
+      pill.addEventListener("click", () => {
+        appState.selectedTargetOverride = pill.dataset.target;
+        calculateAutoEvacuation(appState.lastAutoPayload);
+      });
+    });
+  } else {
+    altWrap.style.display = "none";
+  }
+
   document.getElementById("segmentBreakdown").innerHTML = (safe.segments || []).map(seg => `
     <div class="segment-row">
       <span class="segment-road">${seg.road_name}</span>
@@ -499,103 +563,50 @@ function renderRoute(data) {
     weight: 4.5,
     opacity: 0.95
   });
-  safeLine.bindTooltip(comp.paths_are_identical ? "Evacuation Route" : "Safest AI Detour");
+  safeLine.bindTooltip(comp.paths_are_identical ? "Safest Evacuation Route" : "Safest AI Detour");
   appState.routeSafestLayer.addLayer(safeLine);
 
+  const boundsCoords = [...safe.coordinates];
+
+  // If user entered an off-node location in Uttarakhand, show exact pin + connector to hub
+  const uLoc = payload.user_location;
+  if (uLoc && payload.snapped_distance_km > 0.5) {
+    const connector = L.polyline([[uLoc.lat, uLoc.lon], [payload.nearest_hub.lat, payload.nearest_hub.lon]], {
+      color: "#0284c7",
+      dashArray: "4, 6",
+      weight: 2.5,
+      opacity: 0.85
+    });
+    connector.bindTooltip(`Access to ${payload.nearest_hub.name} (${payload.snapped_distance_km} km)`);
+    appState.routeMarkersLayer.addLayer(connector);
+
+    L.circleMarker([uLoc.lat, uLoc.lon], { radius: 7, fillColor: "#f59e0b", color: "#fff", weight: 2.5, fillOpacity: 1 })
+      .bindTooltip(`Your Location: ${uLoc.name}`).addTo(appState.routeMarkersLayer);
+    boundsCoords.push([uLoc.lat, uLoc.lon]);
+  } else if (safe.coordinates.length >= 1) {
+    L.circleMarker(safe.coordinates[0], { radius: 6, fillColor: "#f59e0b", color: "#fff", weight: 2, fillOpacity: 1 })
+      .bindTooltip(`Your Location: ${data.source.name}`).addTo(appState.routeMarkersLayer);
+  }
+
   if (safe.coordinates.length >= 2) {
-    const startPt = safe.coordinates[0];
     const endPt = safe.coordinates[safe.coordinates.length - 1];
-    L.circleMarker(startPt, { radius: 6, fillColor: "#f59e0b", color: "#fff", weight: 2, fillOpacity: 1 })
-      .bindTooltip(`Start: ${data.source.name}`).addTo(appState.routeMarkersLayer);
     L.circleMarker(endPt, { radius: 7, fillColor: "#10b981", color: "#fff", weight: 2, fillOpacity: 1 })
-      .bindTooltip(`Shelter: ${data.destination.name}`).addTo(appState.routeMarkersLayer);
+      .bindTooltip(`Safest Destination: ${shelter.name}`).addTo(appState.routeMarkersLayer);
   }
 
-  if (safe.coordinates.length > 0) {
-    appState.map.fitBounds(L.latLngBounds(safe.coordinates), { padding: [60, 60] });
-  }
-}
-
-/* ── GPS Shelter Triage ──────────────────────────── */
-async function locateAndTriageShelters() {
-  const btn = document.getElementById("locateEvacuateBtn");
-  btn.disabled = true;
-  btn.textContent = "Locating & ranking shelters...";
-
-  const runTriage = async (payload) => {
-    try {
-      const res = await fetch("/api/evacuate-nearest", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ...payload,
-          blocked_edges: Array.from(appState.blockedEdges),
-          use_live_hotspots: document.getElementById("liveHotspotWeightToggle").checked
-        })
-      });
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        showToast(data.error || "Could not find reachable shelters.");
-        return;
-      }
-
-      document.getElementById("routeSource").value = data.source_node.id;
-      const list = document.getElementById("nearestSheltersList");
-      list.innerHTML = data.shelters.map(s => `
-        <button type="button" class="triage-item" data-target="${s.target_node_id}">
-          <div>
-            <span class="triage-item-name">${s.name}</span>
-            <span class="triage-item-meta">${s.total_distance_km} km · ~${s.estimated_travel_minutes} min · Cap ${s.capacity.toLocaleString()}</span>
-          </div>
-          <span class="triage-item-badge" style="background:${s.badge_color}22;color:${s.badge_color};">
-            Haz ${s.average_hazard}
-          </span>
-        </button>
-      `).join("");
-
-      list.querySelectorAll(".triage-item").forEach(item => {
-        item.addEventListener("click", () => {
-          document.getElementById("routeDestination").value = item.dataset.target;
-          calculateRoute();
-        });
-      });
-
-      document.getElementById("nearestSheltersCard").style.display = "block";
-      if (data.shelters[0]) {
-        document.getElementById("routeDestination").value = data.shelters[0].target_node_id;
-        calculateRoute();
-      }
-      showToast(`Snapped to nearest hub: ${data.source_node.name}`);
-    } catch {
-      showToast("Shelter triage failed.");
-    } finally {
-      btn.disabled = false;
-      btn.textContent = "Locate Me & Find Safest Shelter";
-    }
-  };
-
-  if ("geolocation" in navigator) {
-    navigator.geolocation.getCurrentPosition(
-      pos => runTriage({ lat: pos.coords.latitude, lon: pos.coords.longitude }),
-      () => runTriage({ source_id: document.getElementById("routeSource").value }),
-      { timeout: 5000 }
-    );
-  } else {
-    runTriage({ source_id: document.getElementById("routeSource").value });
+  if (boundsCoords.length > 0) {
+    appState.map.fitBounds(L.latLngBounds(boundsCoords), { padding: [60, 60] });
   }
 }
 
 /* ── Share & URL State ───────────────────────────── */
 function applyUrlParams() {
   const params = new URLSearchParams(window.location.search);
-  const src = params.get("from");
-  const dst = params.get("to");
+  const loc = params.get("loc") || params.get("from");
   const blocked = params.get("blocked");
-  if (src && appState.networkData?.nodes.some(n => n.id === src)) {
-    document.getElementById("routeSource").value = src;
-  }
-  if (dst && appState.networkData?.nodes.some(n => n.id === dst)) {
-    document.getElementById("routeDestination").value = dst;
+  if (loc) {
+    document.getElementById("userLocationInput").value = loc;
+    appState.lastAutoPayload = { query: loc };
   }
   if (blocked) {
     blocked.split(",").filter(Boolean).forEach(id => appState.blockedEdges.add(id));
@@ -606,8 +617,10 @@ function applyUrlParams() {
 
 function shareRouteLink() {
   const url = new URL(window.location.href);
-  url.searchParams.set("from", document.getElementById("routeSource").value);
-  url.searchParams.set("to", document.getElementById("routeDestination").value);
+  const loc = document.getElementById("userLocationInput").value.trim();
+  if (loc) url.searchParams.set("loc", loc);
+  url.searchParams.delete("from");
+  url.searchParams.delete("to");
   if (appState.blockedEdges.size > 0) {
     url.searchParams.set("blocked", Array.from(appState.blockedEdges).join(","));
   } else {
@@ -619,10 +632,10 @@ function shareRouteLink() {
 }
 
 function copySmsPlan() {
-  const d = appState.lastRouteData;
-  if (!d) return;
-  const safe = d.safest_route;
-  const text = `FireGuard Safe Route: ${d.source.name} -> ${d.destination.name} | ${safe.total_distance_km} km (~${safe.estimated_travel_minutes} min) | Via: ${safe.path_names.join(" -> ")} | Avg Hazard: ${safe.average_hazard}`;
+  const resp = appState.lastAutoResponse;
+  if (!resp) return;
+  const safe = resp.route_data.safest_route;
+  const text = `FireGuard Safe Evacuation: From ${resp.user_location.name} -> Safest Shelter: ${resp.selected_shelter.name} | ${safe.total_distance_km} km (~${safe.estimated_travel_minutes} min) | Via: ${safe.path_names.join(" -> ")} | Avg Hazard: ${safe.average_hazard}`;
   navigator.clipboard?.writeText(text)
     .then(() => showToast("SMS evacuation plan copied!"))
     .catch(() => showToast("Could not copy SMS plan."));

@@ -69,3 +69,40 @@ def test_location_risk_endpoint():
 def test_pwa_assets_served():
     assert client.get("/manifest.json").status_code == 200
     assert client.get("/sw.js").status_code == 200
+
+
+def test_geocode_local_hub_and_coordinates():
+    res_hub = client.get("/api/geocode?q=Rishikesh")
+    assert res_hub.status_code == 200
+    assert res_hub.json()["nearest_hub"]["id"] == "RISHIKESH"
+
+    res_coord = client.get("/api/geocode?q=30.25, 78.60")
+    assert res_coord.status_code == 200
+    assert res_coord.json()["location"]["source"] == "coordinates"
+
+
+def test_evacuate_auto_single_location():
+    res = client.post("/api/evacuate-auto", json={
+        "query": "Ramnagar",
+        "blocked_edges": [],
+        "use_live_hotspots": False
+    })
+    assert res.status_code == 200
+    data = res.json()
+    assert data["success"] is True
+    assert data["nearest_hub"]["id"] == "RAMNAGAR"
+    assert data["selected_shelter"]["target_node_id"]
+    assert data["route_data"]["safest_route"]["total_distance_km"] > 0
+    assert len(data["alternatives"]) >= 1
+
+    # Off-node coordinates anywhere in Uttarakhand
+    res_off = client.post("/api/evacuate-auto", json={
+        "query": "30.25, 78.60",
+        "blocked_edges": [],
+        "use_live_hotspots": False
+    })
+    assert res_off.status_code == 200
+    data_off = res_off.json()
+    assert data_off["success"] is True
+    assert data_off["snapped_distance_km"] > 0
+

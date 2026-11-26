@@ -87,35 +87,25 @@
         <!-- MODE 1: Safe Evacuation Routing -->
         <div id="modeRouting" class="panel-section active">
 
-          <!-- GPS Nearest Shelter Triage -->
-          <button type="button" id="locateEvacuateBtn" class="btn-triage">
-            <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"></circle><path d="M12 2v4m0 12v4M2 12h4m12 0h4"></path></svg>
-            Locate Me &amp; Find Safest Shelter
-          </button>
-
-          <!-- Top-3 Nearest Shelters Triage Results -->
-          <div id="nearestSheltersCard" class="triage-card" style="display:none;">
-            <div class="triage-header">
-              <span class="triage-title">Nearest Safe Shelters</span>
-              <button type="button" id="closeTriageBtn" class="btn-mini-close" aria-label="Dismiss shelter suggestions">&times;</button>
+          <!-- Single Location Input (Anywhere in Uttarakhand) -->
+          <div class="field-group" style="margin-bottom:0.75rem;">
+            <label class="field-label" for="userLocationInput">Your Location (Anywhere in Uttarakhand)</label>
+            <div class="location-input-row">
+              <input
+                type="text"
+                id="userLocationInput"
+                class="input-text"
+                list="ukLocationSuggestions"
+                placeholder="Type town, village, or lat, lon..."
+                value="Rishikesh"
+                autocomplete="off"
+              >
+              <datalist id="ukLocationSuggestions"></datalist>
+              <button type="button" id="locateEvacuateBtn" class="btn-gps-inline" title="Use my current GPS location" aria-label="Use my current GPS location">
+                <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"></circle><path d="M12 2v4m0 12v4M2 12h4m12 0h4"></path></svg>
+              </button>
             </div>
-            <div id="nearestSheltersList" class="triage-list"></div>
-          </div>
-
-          <div class="route-inputs-wrap">
-            <div class="field-group">
-              <label class="field-label" for="routeSource">Start Location</label>
-              <select id="routeSource" class="input-select"></select>
-            </div>
-
-            <button type="button" id="swapRouteBtn" class="btn-swap" title="Swap origin and destination" aria-label="Swap start and destination">
-              ⇅
-            </button>
-
-            <div class="field-group">
-              <label class="field-label" for="routeDestination">Evacuation Hub</label>
-              <select id="routeDestination" class="input-select"></select>
-            </div>
+            <p class="hint-text" style="margin-top:0.25rem;">Enter any place in Uttarakhand, use GPS, or click on the map.</p>
           </div>
 
           <!-- Live Satellite Weighting Toggle -->
@@ -141,7 +131,7 @@
           </div>
 
           <button type="button" id="calculateRouteBtn" class="btn-action">
-            Compute Optimal Route
+            Find Safest Path &amp; Shelter
           </button>
 
           <!-- Error / Unreachable Banner -->
@@ -152,6 +142,12 @@
 
           <!-- Route Result Card -->
           <div id="routeResultsCard" class="route-summary-card" style="display:none;">
+            <div class="auto-dest-banner">
+              <div class="auto-dest-label">Auto-Selected Safest Destination</div>
+              <div class="auto-dest-name" id="autoDestName">—</div>
+              <div class="auto-dest-meta" id="autoDestMeta"></div>
+            </div>
+
             <div class="summary-top">
               <span class="summary-tag" id="thesisBadge">AI Safe Detour</span>
               <span class="saving-metric" id="hazardReductionPill"></span>
@@ -165,7 +161,7 @@
                 <span class="metric-hazard" id="shortestHazard"></span>
               </div>
               <div class="metric-col safe-col">
-                <span class="metric-label">Safest Detour (AI)</span>
+                <span class="metric-label">Safest Path (AI)</span>
                 <span class="metric-number" id="safestDist">—</span>
                 <span class="metric-eta" id="safestEta">—</span>
                 <span class="metric-hazard" id="safestHazard"></span>
@@ -174,6 +170,12 @@
 
             <p class="thesis-note" id="thesisText"></p>
             <div class="route-trail" id="pathNodesList"></div>
+
+            <!-- Alternative Safe Shelters -->
+            <div id="alternativeSheltersWrap" class="alt-shelters-wrap" style="display:none;">
+              <span class="field-label" style="margin-bottom:0.3rem;">Other Safe Shelters</span>
+              <div id="alternativeSheltersList" class="alt-shelters-list"></div>
+            </div>
 
             <!-- Expandable Segment-by-Segment Breakdown -->
             <details class="segments-details" id="segmentsDetails">
