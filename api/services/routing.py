@@ -148,9 +148,13 @@ class RiskAwareRouter:
             hazard = float(raw_hazard) * active_hotspot_weight
 
             # Risk-aware cost formula:
-            # Cost = Distance * (1 + alpha * Risk)
-            # High risk causes a heavy routing penalty
-            risk_cost = dist * (1.0 + self.risk_multiplier * (hazard ** 1.5))
+            # Mild penalty for low hazard, steep non-linear avoidance for active fire corridors
+            fire_penalty = self.risk_multiplier * (hazard ** 1.5)
+            if hazard >= 0.65:
+                fire_penalty += 25.0 * (hazard ** 2)
+            elif hazard >= 0.45:
+                fire_penalty += 8.0 * (hazard ** 2)
+            risk_cost = dist * (1.0 + fire_penalty)
 
             G.add_edge(
                 u, v,
