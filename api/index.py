@@ -384,6 +384,30 @@ async def evacuate_auto(req: AutoEvacuateRequest):
             dynamic_hazards=dynamic_hazards
         )
 
+        # If a geometrically closer shelter exists with higher fire hazard, compare
+        # Shortest (closest shelter) vs Safest (auto-selected safest shelter)
+        nearest_by_dist = min(triage["shelters"], key=lambda s: s["shortest_distance_km"])
+        if not req.target_id and nearest_by_dist["target_node_id"] != chosen_shelter["target_node_id"]:
+            s_route = nearest_by_dist["shortest_route"]
+            safe_route = chosen_shelter["route"]
+            s_haz = s_route["average_hazard"]
+            safe_haz = safe_route["average_hazard"]
+            reduction = round(max(0.0, ((s_haz - safe_haz) / s_haz) * 100), 1) if s_haz > 0 else 0.0
+            comparison_route["shortest_route"] = s_route
+            comparison_route["shortest_destination_name"] = nearest_by_dist["name"]
+            comparison_route["comparison"] = {
+                "paths_are_identical": False,
+                "distance_difference_km": round(safe_route["total_distance_km"] - s_route["total_distance_km"], 1),
+                "hazard_exposure_reduction_pct": reduction,
+                "thesis_verified": safe_haz < s_haz,
+                "recommendation": (
+                    f"AI recommends {chosen_shelter['name']} over closer {nearest_by_dist['name']} "
+                    f"to reduce fire hazard exposure by {reduction}%."
+                    if safe_haz < s_haz
+                    else "Direct corridor is clear of critical fire hazards."
+                )
+            }
+
         if user_location is None and lat is not None and lon is not None:
             user_location = {
                 "name": f"Selected Point ({lat:.3f}, {lon:.3f})",

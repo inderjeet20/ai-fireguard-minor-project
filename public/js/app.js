@@ -480,7 +480,8 @@ function renderAutoEvacuation(payload) {
     `${snapNote} · Cap ${shelter.capacity.toLocaleString()}`;
 
   document.getElementById("shortestDist").textContent = `${s.total_distance_km} km`;
-  document.getElementById("shortestEta").textContent = `~${s.estimated_travel_minutes} min`;
+  const shortDestHint = data.shortest_destination_name ? ` · To ${data.shortest_destination_name.split(" ")[0]}` : "";
+  document.getElementById("shortestEta").textContent = `~${s.estimated_travel_minutes} min${shortDestHint}`;
   document.getElementById("safestDist").textContent = `${safe.total_distance_km} km`;
   document.getElementById("safestEta").textContent = `~${safe.estimated_travel_minutes} min`;
 
@@ -547,24 +548,27 @@ function renderAutoEvacuation(payload) {
   appState.routeSafestLayer.clearLayers();
   appState.routeMarkersLayer.clearLayers();
 
-  if (!comp.paths_are_identical) {
-    const directLine = L.polyline(s.coordinates, {
-      color: "#ea580c",
-      dashArray: "6, 8",
-      weight: 3,
-      opacity: 0.78
-    });
-    directLine.bindTooltip("Shortest (Higher Fire Exposure)");
-    appState.routeShortestLayer.addLayer(directLine);
-  }
-
+  // Always draw both Safest (green) and Shortest (orange dashed) routes
   const safeLine = L.polyline(safe.coordinates, {
     color: "#10b981",
-    weight: 4.5,
-    opacity: 0.95
+    weight: 5,
+    opacity: 0.92
   });
-  safeLine.bindTooltip(comp.paths_are_identical ? "Safest Evacuation Route" : "Safest AI Detour");
+  safeLine.bindTooltip(comp.paths_are_identical ? "Safest & Shortest Route (Same Corridor)" : `Safest Path → ${shelter.name}`);
   appState.routeSafestLayer.addLayer(safeLine);
+
+  const directLine = L.polyline(s.coordinates, {
+    color: "#ea580c",
+    dashArray: "6, 8",
+    weight: 3,
+    opacity: comp.paths_are_identical ? 0.7 : 0.88
+  });
+  directLine.bindTooltip(
+    data.shortest_destination_name
+      ? `Shortest Path → ${data.shortest_destination_name} (Hazard ${s.average_hazard})`
+      : `Shortest Path (Hazard ${s.average_hazard})`
+  );
+  appState.routeShortestLayer.addLayer(directLine);
 
   const boundsCoords = [...safe.coordinates];
 

@@ -318,8 +318,10 @@ class RiskAwareRouter:
                 continue
 
             safest_nodes = nx.shortest_path(G, source=source_id, target=target_id, weight="weight")
+            shortest_nodes = nx.shortest_path(G, source=source_id, target=target_id, weight="length")
             risk_cost = nx.path_weight(G, safest_nodes, weight="weight")
             summary = self._summarize_path(G, safest_nodes, f"Evacuation to {shelter['name']}")
+            shortest_summary = self._summarize_path(G, shortest_nodes, f"Shortest to {shelter['name']}")
             ranked.append({
                 "shelter_id": shelter["id"],
                 "target_node_id": target_id,
@@ -329,11 +331,13 @@ class RiskAwareRouter:
                 "risk_cost": round(risk_cost, 2),
                 "average_hazard": summary["average_hazard"],
                 "total_distance_km": summary["total_distance_km"],
+                "shortest_distance_km": shortest_summary["total_distance_km"],
                 "estimated_travel_minutes": summary["estimated_travel_minutes"],
                 "safety_rating": summary["safety_rating"],
                 "badge_color": summary["badge_color"],
                 "path_names": summary["path_names"],
-                "route": summary
+                "route": summary,
+                "shortest_route": shortest_summary
             })
 
         ranked.sort(key=lambda item: (item["risk_cost"], item["estimated_travel_minutes"], -item["capacity"]))
