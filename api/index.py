@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 from typing import Optional, List
 from urllib.parse import parse_qs, urlencode
+import requests
 
 from fastapi import FastAPI, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,11 +19,12 @@ from api.config import (
     SAFE_DESTINATIONS,
     UTTARAKHAND_BBOX,
     RISK_THRESHOLD_LOW,
-    RISK_THRESHOLD_HIGH
+    RISK_THRESHOLD_HIGH,
+    CARTO_BASEMAP_KEY
 )
 from api.services.nasa_firms import firms_service
 from api.services.ml_model import ml_engine, EnvironmentalInput
-from api.services.routing import router_service
+from api.services.routing import router_service, haversine_km
 
 # ---------------------------------------------------------------------------
 # FastAPI App (all routes registered on this instance)
@@ -60,6 +62,15 @@ class RouteRequest(BaseModel):
     target_id: str = Field(..., description="Target shelter node ID")
     blocked_edges: Optional[List[str]] = Field(default=[], description="List of blocked edge IDs")
     risk_multiplier: Optional[float] = Field(default=6.0, description="Risk penalty factor alpha")
+    use_live_hotspots: Optional[bool] = Field(default=False, description="Augment edge hazards with live NASA FIRMS hotspots")
+
+
+class NearestShelterRequest(BaseModel):
+    source_id: Optional[str] = Field(default=None, description="Starting node ID")
+    lat: Optional[float] = Field(default=None, description="User latitude")
+    lon: Optional[float] = Field(default=None, description="User longitude")
+    blocked_edges: Optional[List[str]] = Field(default=[], description="List of blocked edge IDs")
+    use_live_hotspots: Optional[bool] = Field(default=True, description="Augment edge hazards with live NASA FIRMS hotspots")
 
 
 @_fastapi_app.get("/")
@@ -72,6 +83,36 @@ async def root():
         "project": "AI FireGuard: Intelligent Fire Risk & Safe Evacuation",
         "status": "Online",
         "documentation": "/docs"
+    }
+
+
+@_fastapi_app.get("/manifest.json")
+async def pwa_manifest():
+    manifest_file = PUBLIC_DIR / "manifest.json"
+    if manifest_file.exists():
+        return FileResponse(manifest_file, media_type="application/manifest+json")
+    raise HTTPException(status_code=404, detail="Manifest not found")
+
+
+@_fastapi_app.get("/sw.js")
+async def service_worker():
+    sw_file = PUBLIC_DIR / "sw.js"
+    if sw_file.exists():
+        return FileResponse(sw_file, media_type="application/javascript")
+    raise HTTPException(status_code=404, detail="Service worker not found")
+
+
+@_fastapi_app.get("/api/config/client")
+async def get_client_config():
+    """Returns client-safe basemap tile URLs from server configuration."""
+    return {
+        "basemaps": {
+            "voyager": f"https://basemaps.cartocdn.com/rastertiles/voyager/{{z}}/{{x}}/{{y}}{{r}}.png?key={CARTO_BASEMAP_KEY}",
+            "dark": f"https://basemaps.cartocdn.com/rastertiles/dark_all/{{z}}/{{x}}/{{y}}{{r}}.png?key={CARTO_BASEMAP_KEY}",
+            "light": f"https://basemaps.cartocdn.com/rastertiles/light_all/{{z}}/{{x}}/{{y}}{{r}}.png?key={CARTO_BASEMAP_KEY}"
+        },
+        "region": "Uttarakhand, India",
+        "bounding_box": UTTARAKHAND_BBOX
     }
 
 
@@ -119,12 +160,23 @@ async def predict_risk(payload: EnvironmentalInput):
         )
 
 
+def _get_dynamic_hazards_if_requested(use_live_hotspots: bool, days: int = 5):
+    if not use_live_hotspots:
+        return None
+    hotspot_data = firms_service.fetch_hotspots(day_range=days)
+    hotspots = hotspot_data.get("hotspots", [])
+    return router_service.compute_dynamic_edge_hazards(hotspots)
+
+
 @_fastapi_app.get("/api/network")
-async def get_network():
+async def get_network(live: bool = Query(False, description="Include live NASA FIRMS dynamic edge hazards")):
     """
     Returns the evacuation road network, nodes, edges, and designated safe shelters.
     """
-    return router_service.get_network_overview()
+    overview = router_service.get_network_overview()
+    if live:
+        overview["dynamic_hazards"] = _get_dynamic_hazards_if_requested(True)
+    return overview
 
 
 @_fastapi_app.post("/api/route")
@@ -134,11 +186,13 @@ async def calculate_route(req: RouteRequest):
     Evaluates TC-04 (basic route), TC-05 (shortest vs safest), and TC-06 (road blockage).
     """
     try:
+        dynamic_hazards = _get_dynamic_hazards_if_requested(bool(req.use_live_hotspots))
         result = router_service.compute_evacuation_routes(
             source_id=req.source_id,
             target_id=req.target_id,
             blocked_edges=req.blocked_edges,
-            risk_multiplier=req.risk_multiplier
+            risk_multiplier=req.risk_multiplier,
+            dynamic_hazards=dynamic_hazards
         )
         if not result.get("success", False):
             return JSONResponse(status_code=400, content=result)
@@ -147,6 +201,101 @@ async def calculate_route(req: RouteRequest):
         raise HTTPException(status_code=400, detail=str(ve))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Routing failure: {str(e)}")
+
+
+@_fastapi_app.post("/api/evacuate-nearest")
+async def evacuate_nearest(req: NearestShelterRequest):
+    """
+    Snaps GPS coordinates (or source_id) to the nearest road node and ranks
+    the top 3 reachable designated shelters by safety, ETA, and capacity.
+    """
+    try:
+        dynamic_hazards = _get_dynamic_hazards_if_requested(bool(req.use_live_hotspots))
+        result = router_service.find_safest_shelters(
+            source_id=req.source_id,
+            lat=req.lat,
+            lon=req.lon,
+            blocked_edges=req.blocked_edges,
+            dynamic_hazards=dynamic_hazards,
+            top_k=3
+        )
+        if not result.get("success", False):
+            return JSONResponse(status_code=400, content=result)
+        return result
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Shelter triage failure: {str(e)}")
+
+
+@_fastapi_app.get("/api/location-risk")
+async def get_location_risk(
+    lat: float = Query(..., ge=25.0, le=35.0, description="Latitude in Uttarakhand region"),
+    lon: float = Query(..., ge=75.0, le=85.0, description="Longitude in Uttarakhand region")
+):
+    """
+    Fetches live meteorological conditions (Open-Meteo with offline fallback),
+    counts nearby NASA FIRMS hotspots within 15 km, and evaluates ML fire risk.
+    """
+    weather = {
+        "temperature": 33.5,
+        "relative_humidity": 32.0,
+        "wind_speed": 18.0,
+        "rainfall": 0.0
+    }
+    weather_source = "Regional Baseline (Offline Fallback)"
+
+    try:
+        resp = requests.get(
+            "https://api.open-meteo.com/v1/forecast",
+            params={
+                "latitude": lat,
+                "longitude": lon,
+                "current": "temperature_2m,relative_humidity_2m,wind_speed_10m,precipitation"
+            },
+            timeout=3.0
+        )
+        if resp.status_code == 200:
+            current = resp.json().get("current", {})
+            if "temperature_2m" in current:
+                weather = {
+                    "temperature": float(current.get("temperature_2m", 33.5)),
+                    "relative_humidity": float(current.get("relative_humidity_2m", 32.0)),
+                    "wind_speed": float(current.get("wind_speed_10m", 18.0)),
+                    "rainfall": float(current.get("precipitation", 0.0))
+                }
+                weather_source = "Open-Meteo Live Weather"
+    except Exception:
+        pass
+
+    hotspot_data = firms_service.fetch_hotspots(day_range=5)
+    hotspots = hotspot_data.get("hotspots", [])
+    nearby_hotspots = sum(
+        1 for h in hotspots if haversine_km(lat, lon, h["lat"], h["lon"]) <= 15.0
+    )
+
+    nearest_node, dist_to_node_km = router_service.find_nearest_node(lat, lon)
+    payload = EnvironmentalInput(
+        temperature=weather["temperature"],
+        relative_humidity=weather["relative_humidity"],
+        wind_speed=weather["wind_speed"],
+        rainfall=weather["rainfall"],
+        ndvi=0.42,
+        active_hotspots_nearby=nearby_hotspots,
+        distance_to_settlement_km=round(min(25.0, dist_to_node_km), 2)
+    )
+    prediction = ml_engine.predict(payload)
+
+    return {
+        "status": "success",
+        "coordinates": {"lat": round(lat, 4), "lon": round(lon, 4)},
+        "nearest_hub": nearest_node["name"],
+        "distance_to_hub_km": dist_to_node_km,
+        "weather_source": weather_source,
+        "weather": weather,
+        "nearby_hotspots_15km": nearby_hotspots,
+        "prediction": prediction
+    }
 
 
 @_fastapi_app.get("/api/test-cases")

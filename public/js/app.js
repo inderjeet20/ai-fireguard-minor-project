@@ -1,15 +1,7 @@
 /**
- * FireGuard — Application Logic
- * Carto basemaps · NASA FIRMS hotspots · Dijkstra risk-aware routing · ML risk prediction
+ * FireGuard — Product-Grade Application Logic
+ * Server-configured basemaps · Interactive road network · Live satellite risk · Shelter triage
  */
-
-const CARTO_KEY = "cb1_411n_1_52d3478f6a48862b43f7f2bd";
-
-const CARTO_STYLES = {
-  voyager: `https://basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png?key=${CARTO_KEY}`,
-  dark:    `https://basemaps.cartocdn.com/rastertiles/dark_all/{z}/{x}/{y}{r}.png?key=${CARTO_KEY}`,
-  light:   `https://basemaps.cartocdn.com/rastertiles/light_all/{z}/{x}/{y}{r}.png?key=${CARTO_KEY}`
-};
 
 const PRESETS = {
   cool_wet: { temp: 18, humidity: 82, wind: 10, rain: 25 },
@@ -18,29 +10,74 @@ const PRESETS = {
   extreme:  { temp: 42, humidity: 12, wind: 40, rain:  0 }
 };
 
-const appState = {
-  map: null,
-  currentTileLayer: null,
-  fireLayer: null,
-  routeShortestLayer: null,
-  routeSafestLayer: null,
-  shelterLayer: null,
-  networkData: null
+const FALLBACK_TILES = {
+  voyager: "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
+  dark:    "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
+  light:   "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
 };
 
-document.addEventListener("DOMContentLoaded", () => {
+const appState = {
+  map: null,
+  basemaps: { ...FALLBACK_TILES },
+  currentTileLayer: null,
+  fireLayer: null,
+  roadNetworkLayer: null,
+  routeShortestLayer: null,
+  routeSafestLayer: null,
+  routeMarkersLayer: null,
+  shelterLayer: null,
+  networkData: null,
+  blockedEdges: new Set(),
+  lastRouteData: null,
+  riskDebounceTimer: null
+};
+
+document.addEventListener("DOMContentLoaded", async () => {
+  registerServiceWorker();
+  await loadClientConfig();
   initMap();
   initThemeSwitcher();
+  initMobilePanel();
   initPanelModes();
-  initRouting();
+  initLayerToggles();
+  initRoutingControls();
   initMLSliders();
   initTestModal();
 
-  loadHotspots();
-  loadNetwork();
+  await Promise.all([loadHotspots(), loadNetwork()]);
+  applyUrlParams();
+  await calculateRoute();
   evaluateRisk();
   fetchTestResults();
 });
+
+function registerServiceWorker() {
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }
+}
+
+async function loadClientConfig() {
+  try {
+    const res = await fetch("/api/config/client");
+    if (res.ok) {
+      const data = await res.json();
+      if (data.basemaps) appState.basemaps = data.basemaps;
+    }
+  } catch {
+    // Fallback OpenStreetMap tiles already set
+  }
+}
+
+/* ── Toast Helper ────────────────────────────────── */
+function showToast(message) {
+  const container = document.getElementById("toastContainer");
+  const el = document.createElement("div");
+  el.className = "toast";
+  el.textContent = message;
+  container.appendChild(el);
+  setTimeout(() => el.remove(), 3000);
+}
 
 /* ── Map Setup ───────────────────────────────────── */
 function initMap() {
@@ -48,19 +85,24 @@ function initMap() {
   appState.map = L.map("map", { center, zoom: 8, zoomControl: false });
   L.control.zoom({ position: "topright" }).addTo(appState.map);
 
-  appState.currentTileLayer = L.tileLayer(CARTO_STYLES.voyager, {
-    attribution: '&copy; <a href="https://carto.com/">CARTO</a> &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+  appState.currentTileLayer = L.tileLayer(appState.basemaps.voyager, {
+    attribution: "&copy; CARTO &copy; OpenStreetMap",
     maxZoom: 19
   }).addTo(appState.map);
 
+  appState.roadNetworkLayer   = L.layerGroup().addTo(appState.map);
   appState.fireLayer          = L.layerGroup().addTo(appState.map);
   appState.routeShortestLayer = L.layerGroup().addTo(appState.map);
   appState.routeSafestLayer   = L.layerGroup().addTo(appState.map);
+  appState.routeMarkersLayer  = L.layerGroup().addTo(appState.map);
   appState.shelterLayer       = L.layerGroup().addTo(appState.map);
 
   document.getElementById("recenterBtn").addEventListener("click", () => {
     appState.map.setView(center, 8, { animate: true });
   });
+
+  // Click anywhere on map to inspect live weather & fire risk
+  appState.map.on("click", e => inspectLocationRisk(e.latlng.lat, e.latlng.lng));
 }
 
 function initThemeSwitcher() {
@@ -69,47 +111,78 @@ function initThemeSwitcher() {
     btn.addEventListener("click", () => {
       btns.forEach(b => b.classList.remove("active"));
       btn.classList.add("active");
-      const url = CARTO_STYLES[btn.dataset.theme] || CARTO_STYLES.voyager;
+
+      const theme = btn.dataset.theme || "voyager";
+      document.body.dataset.theme = theme === "dark" ? "dark" : "light";
+
+      const url = appState.basemaps[theme] || appState.basemaps.voyager;
       if (appState.currentTileLayer) appState.map.removeLayer(appState.currentTileLayer);
       appState.currentTileLayer = L.tileLayer(url, { maxZoom: 19 }).addTo(appState.map);
     });
   });
 }
 
-/* ── Panel Tabs ──────────────────────────────────── */
+function initMobilePanel() {
+  const panel = document.getElementById("floatingPanel");
+  const btn = document.getElementById("panelCollapseBtn");
+  btn.addEventListener("click", () => {
+    const collapsed = panel.classList.toggle("collapsed");
+    btn.setAttribute("aria-expanded", String(!collapsed));
+  });
+}
+
 function initPanelModes() {
   const tabs = document.querySelectorAll(".mode-tab");
-  const routing = document.getElementById("modeRouting");
-  const predict = document.getElementById("modePredict");
-
   tabs.forEach(tab => {
-    tab.addEventListener("click", () => {
-      tabs.forEach(t => t.classList.remove("active"));
-      tab.classList.add("active");
-      if (tab.dataset.mode === "routing") {
-        routing.classList.add("active");
-        predict.classList.remove("active");
-      } else {
-        predict.classList.add("active");
-        routing.classList.remove("active");
-      }
+    tab.addEventListener("click", () => switchPanelMode(tab.dataset.mode));
+  });
+}
+
+function switchPanelMode(mode) {
+  document.querySelectorAll(".mode-tab").forEach(t => {
+    const active = t.dataset.mode === mode;
+    t.classList.toggle("active", active);
+    t.setAttribute("aria-selected", String(active));
+  });
+  document.getElementById("modeRouting").classList.toggle("active", mode === "routing");
+  document.getElementById("modePredict").classList.toggle("active", mode === "predict");
+}
+
+function initLayerToggles() {
+  const layerMap = {
+    fires: () => appState.fireLayer,
+    roads: () => appState.roadNetworkLayer,
+    shelters: () => appState.shelterLayer
+  };
+  document.querySelectorAll(".layer-chip").forEach(chip => {
+    chip.addEventListener("click", () => {
+      const layer = layerMap[chip.dataset.layer]?.();
+      if (!layer) return;
+      const active = chip.classList.toggle("active");
+      if (active) appState.map.addLayer(layer);
+      else appState.map.removeLayer(layer);
     });
   });
 }
 
 /* ── NASA FIRMS Hotspots ─────────────────────────── */
 async function loadHotspots() {
+  const days = document.getElementById("hotspotDaysSelect").value || 5;
+  const label = document.getElementById("activeFiresCountText");
+  label.textContent = "Syncing satellite feed...";
+
   try {
-    const res  = await fetch("/api/hotspots");
+    const res = await fetch(`/api/hotspots?days=${encodeURIComponent(days)}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
 
     if (data.status === "success") {
-      document.getElementById("activeFiresCountText").textContent =
-        `${data.count.toLocaleString()} Active Satellite Fires`;
+      const modeTag = data.live ? "Live" : "Cached";
+      label.textContent = `${data.count.toLocaleString()} Active Fires (${modeTag})`;
 
       appState.fireLayer.clearLayers();
       data.hotspots.forEach(h => {
-        const radius = Math.min(14, Math.max(4, Math.sqrt(h.frp) * 2.2));
+        const radius = Math.min(14, Math.max(4, Math.sqrt(h.frp || 1) * 2.2));
         const marker = L.circleMarker([h.lat, h.lon], {
           radius,
           fillColor: "#ef4444",
@@ -120,10 +193,11 @@ async function loadHotspots() {
         });
         marker.bindPopup(`
           <div style="font-size:12px;font-family:sans-serif;">
-            <strong style="color:#b91c1c;">🔥 VIIRS Fire Hotspot</strong><br>
-            <strong>FRP:</strong> ${h.frp.toFixed(2)} MW<br>
-            <strong>Brightness:</strong> ${h.brightness.toFixed(1)} K<br>
-            <strong>Confidence:</strong> ${h.confidence}
+            <strong style="color:#b91c1c;">VIIRS Fire Hotspot</strong><br>
+            <strong>FRP:</strong> ${Number(h.frp).toFixed(2)} MW<br>
+            <strong>Brightness:</strong> ${Number(h.brightness).toFixed(1)} K<br>
+            <strong>Confidence:</strong> ${h.confidence}<br>
+            <strong>Detected:</strong> ${h.date || "Recent"}
           </div>
         `);
         appState.fireLayer.addLayer(marker);
@@ -131,246 +205,570 @@ async function loadHotspots() {
     }
   } catch (err) {
     console.error("Hotspots fetch error:", err);
+    label.textContent = "Satellite feed unavailable";
+    showToast("Could not refresh NASA FIRMS hotspots.");
   }
 }
 
 /* ── Road Network & Shelters ─────────────────────── */
 async function loadNetwork() {
   try {
-    const res  = await fetch("/api/network");
+    const useLive = document.getElementById("liveHotspotWeightToggle").checked;
+    const res = await fetch(`/api/network?live=${useLive}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     appState.networkData = data;
 
-    appState.shelterLayer.clearLayers();
-    data.shelters.forEach(s => {
-      const marker = L.circleMarker([s.lat, s.lon], {
-        radius: 7,
-        fillColor: "#0284c7",
-        color: "#0369a1",
-        weight: 2,
-        fillOpacity: 0.9
-      });
-      marker.bindPopup(`
-        <div style="font-size:12px;font-family:sans-serif;">
-          <strong style="color:#0284c7;">🛡️ ${s.name}</strong><br>
-          <strong>Capacity:</strong> ${s.capacity} persons<br>
-          <strong>Status:</strong> Active Evacuation Hub
-        </div>
-      `);
-      appState.shelterLayer.addLayer(marker);
-    });
-
-    calculateRoute();
+    populateNodeDropdowns(data.nodes || []);
+    renderRoadNetworkLayer(data);
+    renderShelterMarkers(data.shelters || []);
+    document.getElementById("activeSheltersCountText").textContent = `${(data.shelters || []).length} Safe Shelters`;
   } catch (err) {
     console.error("Network fetch error:", err);
+    showToast("Failed to load road network.");
   }
 }
 
-/* ── Routing ─────────────────────────────────────── */
-function initRouting() {
+function populateNodeDropdowns(nodes) {
+  const srcSelect = document.getElementById("routeSource");
+  const dstSelect = document.getElementById("routeDestination");
+  const prevSrc = srcSelect.value || "RISHIKESH";
+  const prevDst = dstSelect.value || "SRINAGAR";
+
+  const sorted = [...nodes].sort((a, b) => a.name.localeCompare(b.name));
+  const optionsHtml = sorted.map(n =>
+    `<option value="${n.id}">${n.name}${n.is_shelter ? " (Safe Hub)" : ""}</option>`
+  ).join("");
+
+  srcSelect.innerHTML = optionsHtml;
+  dstSelect.innerHTML = optionsHtml;
+
+  srcSelect.value = nodes.some(n => n.id === prevSrc) ? prevSrc : (nodes[0]?.id || "");
+  dstSelect.value = nodes.some(n => n.id === prevDst) ? prevDst : (nodes[1]?.id || "");
+}
+
+function renderRoadNetworkLayer(data) {
+  appState.roadNetworkLayer.clearLayers();
+  const nodesById = Object.fromEntries((data.nodes || []).map(n => [n.id, n]));
+  const dynamicHazards = data.dynamic_hazards || {};
+
+  (data.edges || []).forEach(edge => {
+    const u = nodesById[edge.u];
+    const v = nodesById[edge.v];
+    if (!u || !v) return;
+
+    const isBlocked = appState.blockedEdges.has(edge.id);
+    const hazard = dynamicHazards[edge.id] ?? edge.base_hazard ?? 0.1;
+
+    let color = "#94a3b8";
+    if (isBlocked) color = "#ef4444";
+    else if (hazard >= 0.65) color = "#f97316";
+    else if (hazard >= 0.30) color = "#eab308";
+
+    const line = L.polyline([[u.lat, u.lon], [v.lat, v.lon]], {
+      color,
+      weight: isBlocked ? 3.5 : 2.2,
+      opacity: isBlocked ? 0.9 : 0.45,
+      dashArray: isBlocked ? "4, 6" : null
+    });
+
+    line.bindTooltip(
+      `${edge.road_name} · ${edge.distance_km} km · Hazard ${(hazard * 100).toFixed(0)}%${isBlocked ? " [BLOCKED]" : " (Click to block)"}`
+    );
+
+    line.on("click", e => {
+      L.DomEvent.stopPropagation(e);
+      toggleBlockedEdge(edge.id, edge.road_name);
+    });
+
+    appState.roadNetworkLayer.addLayer(line);
+  });
+}
+
+function renderShelterMarkers(shelters) {
+  appState.shelterLayer.clearLayers();
+  shelters.forEach(s => {
+    const marker = L.circleMarker([s.lat, s.lon], {
+      radius: 7,
+      fillColor: "#0284c7",
+      color: "#0369a1",
+      weight: 2,
+      fillOpacity: 0.9
+    });
+    marker.bindPopup(`
+      <div style="font-size:12px;font-family:sans-serif;">
+        <strong style="color:#0284c7;">${s.name}</strong><br>
+        <strong>Type:</strong> ${s.type}<br>
+        <strong>Capacity:</strong> ${s.capacity.toLocaleString()} persons
+      </div>
+    `);
+    appState.shelterLayer.addLayer(marker);
+  });
+}
+
+/* ── Routing & Blockage Controls ─────────────────── */
+function initRoutingControls() {
   document.getElementById("calculateRouteBtn").addEventListener("click", calculateRoute);
+  document.getElementById("retryRouteBtn").addEventListener("click", calculateRoute);
 
-  const checkbox   = document.getElementById("blockDirectGorge");
-  const card       = document.getElementById("hazardToggleCard");
-  const statusLbl  = document.getElementById("toggleStatusLabel");
+  document.getElementById("routeSource").addEventListener("change", calculateRoute);
+  document.getElementById("routeDestination").addEventListener("change", calculateRoute);
 
-  // Update visual state immediately when toggled
-  checkbox.addEventListener("change", () => {
-    const blocked = checkbox.checked;
-    card.classList.toggle("blocked", blocked);
-    statusLbl.textContent = blocked ? "BLOCKED" : "OPEN";
+  document.getElementById("swapRouteBtn").addEventListener("click", () => {
+    const src = document.getElementById("routeSource");
+    const dst = document.getElementById("routeDestination");
+    const tmp = src.value;
+    src.value = dst.value;
+    dst.value = tmp;
     calculateRoute();
+  });
+
+  document.getElementById("liveHotspotWeightToggle").addEventListener("change", async () => {
+    await loadNetwork();
+    calculateRoute();
+  });
+
+  document.getElementById("hotspotDaysSelect").addEventListener("change", async () => {
+    await loadHotspots();
+    await loadNetwork();
+    calculateRoute();
+  });
+
+  document.getElementById("clearBlockedBtn").addEventListener("click", () => {
+    appState.blockedEdges.clear();
+    renderBlockedChips();
+    if (appState.networkData) renderRoadNetworkLayer(appState.networkData);
+    calculateRoute();
+  });
+
+  document.getElementById("locateEvacuateBtn").addEventListener("click", locateAndTriageShelters);
+  document.getElementById("closeTriageBtn").addEventListener("click", () => {
+    document.getElementById("nearestSheltersCard").style.display = "none";
+  });
+
+  document.getElementById("shareRouteBtn").addEventListener("click", shareRouteLink);
+  document.getElementById("copySmsBtn").addEventListener("click", copySmsPlan);
+}
+
+function toggleBlockedEdge(edgeId, roadName) {
+  if (appState.blockedEdges.has(edgeId)) {
+    appState.blockedEdges.delete(edgeId);
+    showToast(`Reopened: ${roadName || edgeId}`);
+  } else {
+    appState.blockedEdges.add(edgeId);
+    showToast(`Blocked: ${roadName || edgeId}`);
+  }
+  renderBlockedChips();
+  if (appState.networkData) renderRoadNetworkLayer(appState.networkData);
+  calculateRoute();
+}
+
+function renderBlockedChips() {
+  const container = document.getElementById("blockedEdgesList");
+  const clearBtn = document.getElementById("clearBlockedBtn");
+  const edgesById = Object.fromEntries((appState.networkData?.edges || []).map(e => [e.id, e]));
+
+  clearBtn.style.display = appState.blockedEdges.size > 0 ? "inline-block" : "none";
+  container.innerHTML = Array.from(appState.blockedEdges).map(id => {
+    const label = edgesById[id]?.road_name || id;
+    return `<button type="button" class="blocked-chip" data-edge-id="${id}" title="Click to unblock">${label} &times;</button>`;
+  }).join("");
+
+  container.querySelectorAll(".blocked-chip").forEach(chip => {
+    chip.addEventListener("click", () => toggleBlockedEdge(chip.dataset.edgeId));
   });
 }
 
 async function calculateRoute() {
   const source = document.getElementById("routeSource").value;
   const target = document.getElementById("routeDestination").value;
-
-  const checkbox = document.getElementById("blockDirectGorge");
-  const blocked  = checkbox.checked ? [checkbox.value] : [];
+  if (!source || !target) return;
 
   const btn = document.getElementById("calculateRouteBtn");
+  const errBanner = document.getElementById("routeErrorBanner");
+  errBanner.style.display = "none";
   btn.textContent = "Computing...";
   btn.disabled = true;
 
   try {
-    const res  = await fetch("/api/route", {
+    const useLive = document.getElementById("liveHotspotWeightToggle").checked;
+    const res = await fetch("/api/route", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         source_id: source,
         target_id: target,
-        blocked_edges: blocked,
-        risk_multiplier: 6.0
+        blocked_edges: Array.from(appState.blockedEdges),
+        risk_multiplier: 6.0,
+        use_live_hotspots: useLive
       })
     });
     const data = await res.json();
     if (res.ok && data.success) {
+      appState.lastRouteData = data;
       renderRoute(data);
+    } else {
+      showRouteError(data.error || data.detail || "No traversable corridor found.");
     }
   } catch (err) {
     console.error("Routing error:", err);
+    showRouteError("Unable to reach routing server. Check connection and retry.");
   } finally {
     btn.textContent = "Compute Optimal Route";
     btn.disabled = false;
   }
 }
 
+function showRouteError(message) {
+  document.getElementById("routeResultsCard").style.display = "none";
+  document.getElementById("routeErrorText").textContent = message;
+  document.getElementById("routeErrorBanner").style.display = "flex";
+  appState.routeShortestLayer.clearLayers();
+  appState.routeSafestLayer.clearLayers();
+  appState.routeMarkersLayer.clearLayers();
+}
+
 function renderRoute(data) {
   const card = document.getElementById("routeResultsCard");
   card.style.display = "block";
 
-  const s    = data.shortest_route;
+  const s = data.shortest_route;
   const safe = data.safest_route;
   const comp = data.comparison;
 
   document.getElementById("shortestDist").textContent = `${s.total_distance_km} km`;
-  document.getElementById("safestDist").textContent   = `${safe.total_distance_km} km`;
+  document.getElementById("shortestEta").textContent = `~${s.estimated_travel_minutes} min`;
+  document.getElementById("safestDist").textContent = `${safe.total_distance_km} km`;
+  document.getElementById("safestEta").textContent = `~${safe.estimated_travel_minutes} min`;
 
   const sHaz = document.getElementById("shortestHazard");
   sHaz.textContent = `Hazard: ${s.average_hazard > 0.5 ? "High" : "Low"} (${s.average_hazard})`;
-  sHaz.className   = `metric-hazard ${s.average_hazard > 0.5 ? "hazard-danger" : "hazard-safe"}`;
+  sHaz.className = `metric-hazard ${s.average_hazard > 0.5 ? "hazard-danger" : "hazard-safe"}`;
 
   const safeHaz = document.getElementById("safestHazard");
   safeHaz.textContent = `Hazard: ${safe.average_hazard > 0.5 ? "High" : "Low"} (${safe.average_hazard})`;
-  safeHaz.className   = `metric-hazard ${safe.average_hazard > 0.5 ? "hazard-danger" : "hazard-safe"}`;
+  safeHaz.className = `metric-hazard ${safe.average_hazard > 0.5 ? "hazard-danger" : "hazard-safe"}`;
 
   const reductionPill = document.getElementById("hazardReductionPill");
-  const thesisBadge   = document.getElementById("thesisBadge");
-  const thesisText    = document.getElementById("thesisText");
+  const thesisBadge = document.getElementById("thesisBadge");
+  const thesisText = document.getElementById("thesisText");
 
   if (comp.thesis_verified) {
-    thesisBadge.textContent   = "AI Safe Detour";
+    thesisBadge.textContent = "AI Safe Detour";
     reductionPill.textContent = `-${comp.hazard_exposure_reduction_pct}% Risk`;
     thesisText.innerHTML = `
       <strong>Principle:</strong> "The shortest route is not necessarily the safest route."
-      AI detour bypassed the fire corridor — hazard reduced by <strong>${comp.hazard_exposure_reduction_pct}%</strong>.
+      AI detour (+${comp.distance_difference_km} km) reduced fire exposure by <strong>${comp.hazard_exposure_reduction_pct}%</strong>.
     `;
   } else {
-    thesisBadge.textContent   = "Direct Route Safe";
+    thesisBadge.textContent = "Direct Route Safe";
     reductionPill.textContent = "";
-    thesisText.textContent    = "Direct corridor is clear of critical fire hazards.";
+    thesisText.textContent = comp.recommendation;
   }
 
-  // Node trail
-  const trail = document.getElementById("pathNodesList");
-  trail.innerHTML = safe.path_names.map((n, i) => `
+  document.getElementById("pathNodesList").innerHTML = safe.path_names.map((n, i) => `
     <span class="trail-chip">${n}</span>
     ${i < safe.path_names.length - 1 ? '<span style="color:#94a3b8;">→</span>' : ""}
   `).join("");
 
-  // Map lines
+  document.getElementById("segmentBreakdown").innerHTML = (safe.segments || []).map(seg => `
+    <div class="segment-row">
+      <span class="segment-road">${seg.road_name}</span>
+      <span class="segment-meta">${seg.distance_km} km · Haz ${seg.hazard_level}</span>
+    </div>
+  `).join("");
+
+  // Map lines & endpoint markers
   appState.routeShortestLayer.clearLayers();
   appState.routeSafestLayer.clearLayers();
+  appState.routeMarkersLayer.clearLayers();
 
   if (!comp.paths_are_identical) {
     const directLine = L.polyline(s.coordinates, {
       color: "#ea580c",
       dashArray: "6, 8",
       weight: 3,
-      opacity: 0.75
+      opacity: 0.78
     });
-    directLine.bindTooltip("Shortest (High Fire Exposure)");
+    directLine.bindTooltip("Shortest (Higher Fire Exposure)");
     appState.routeShortestLayer.addLayer(directLine);
   }
 
   const safeLine = L.polyline(safe.coordinates, {
     color: "#10b981",
-    weight: 4,
+    weight: 4.5,
     opacity: 0.95
   });
   safeLine.bindTooltip(comp.paths_are_identical ? "Evacuation Route" : "Safest AI Detour");
   appState.routeSafestLayer.addLayer(safeLine);
 
-  appState.map.fitBounds(L.latLngBounds(safe.coordinates), { padding: [60, 60] });
+  if (safe.coordinates.length >= 2) {
+    const startPt = safe.coordinates[0];
+    const endPt = safe.coordinates[safe.coordinates.length - 1];
+    L.circleMarker(startPt, { radius: 6, fillColor: "#f59e0b", color: "#fff", weight: 2, fillOpacity: 1 })
+      .bindTooltip(`Start: ${data.source.name}`).addTo(appState.routeMarkersLayer);
+    L.circleMarker(endPt, { radius: 7, fillColor: "#10b981", color: "#fff", weight: 2, fillOpacity: 1 })
+      .bindTooltip(`Shelter: ${data.destination.name}`).addTo(appState.routeMarkersLayer);
+  }
+
+  if (safe.coordinates.length > 0) {
+    appState.map.fitBounds(L.latLngBounds(safe.coordinates), { padding: [60, 60] });
+  }
+}
+
+/* ── GPS Shelter Triage ──────────────────────────── */
+async function locateAndTriageShelters() {
+  const btn = document.getElementById("locateEvacuateBtn");
+  btn.disabled = true;
+  btn.textContent = "Locating & ranking shelters...";
+
+  const runTriage = async (payload) => {
+    try {
+      const res = await fetch("/api/evacuate-nearest", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...payload,
+          blocked_edges: Array.from(appState.blockedEdges),
+          use_live_hotspots: document.getElementById("liveHotspotWeightToggle").checked
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        showToast(data.error || "Could not find reachable shelters.");
+        return;
+      }
+
+      document.getElementById("routeSource").value = data.source_node.id;
+      const list = document.getElementById("nearestSheltersList");
+      list.innerHTML = data.shelters.map(s => `
+        <button type="button" class="triage-item" data-target="${s.target_node_id}">
+          <div>
+            <span class="triage-item-name">${s.name}</span>
+            <span class="triage-item-meta">${s.total_distance_km} km · ~${s.estimated_travel_minutes} min · Cap ${s.capacity.toLocaleString()}</span>
+          </div>
+          <span class="triage-item-badge" style="background:${s.badge_color}22;color:${s.badge_color};">
+            Haz ${s.average_hazard}
+          </span>
+        </button>
+      `).join("");
+
+      list.querySelectorAll(".triage-item").forEach(item => {
+        item.addEventListener("click", () => {
+          document.getElementById("routeDestination").value = item.dataset.target;
+          calculateRoute();
+        });
+      });
+
+      document.getElementById("nearestSheltersCard").style.display = "block";
+      if (data.shelters[0]) {
+        document.getElementById("routeDestination").value = data.shelters[0].target_node_id;
+        calculateRoute();
+      }
+      showToast(`Snapped to nearest hub: ${data.source_node.name}`);
+    } catch {
+      showToast("Shelter triage failed.");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Locate Me & Find Safest Shelter";
+    }
+  };
+
+  if ("geolocation" in navigator) {
+    navigator.geolocation.getCurrentPosition(
+      pos => runTriage({ lat: pos.coords.latitude, lon: pos.coords.longitude }),
+      () => runTriage({ source_id: document.getElementById("routeSource").value }),
+      { timeout: 5000 }
+    );
+  } else {
+    runTriage({ source_id: document.getElementById("routeSource").value });
+  }
+}
+
+/* ── Share & URL State ───────────────────────────── */
+function applyUrlParams() {
+  const params = new URLSearchParams(window.location.search);
+  const src = params.get("from");
+  const dst = params.get("to");
+  const blocked = params.get("blocked");
+  if (src && appState.networkData?.nodes.some(n => n.id === src)) {
+    document.getElementById("routeSource").value = src;
+  }
+  if (dst && appState.networkData?.nodes.some(n => n.id === dst)) {
+    document.getElementById("routeDestination").value = dst;
+  }
+  if (blocked) {
+    blocked.split(",").filter(Boolean).forEach(id => appState.blockedEdges.add(id));
+    renderBlockedChips();
+    if (appState.networkData) renderRoadNetworkLayer(appState.networkData);
+  }
+}
+
+function shareRouteLink() {
+  const url = new URL(window.location.href);
+  url.searchParams.set("from", document.getElementById("routeSource").value);
+  url.searchParams.set("to", document.getElementById("routeDestination").value);
+  if (appState.blockedEdges.size > 0) {
+    url.searchParams.set("blocked", Array.from(appState.blockedEdges).join(","));
+  } else {
+    url.searchParams.delete("blocked");
+  }
+  navigator.clipboard?.writeText(url.toString())
+    .then(() => showToast("Shareable route link copied!"))
+    .catch(() => showToast("Copy failed — use address bar URL."));
+}
+
+function copySmsPlan() {
+  const d = appState.lastRouteData;
+  if (!d) return;
+  const safe = d.safest_route;
+  const text = `FireGuard Safe Route: ${d.source.name} -> ${d.destination.name} | ${safe.total_distance_km} km (~${safe.estimated_travel_minutes} min) | Via: ${safe.path_names.join(" -> ")} | Avg Hazard: ${safe.average_hazard}`;
+  navigator.clipboard?.writeText(text)
+    .then(() => showToast("SMS evacuation plan copied!"))
+    .catch(() => showToast("Could not copy SMS plan."));
+}
+
+/* ── Map Click -> Live Location Risk ─────────────── */
+async function inspectLocationRisk(lat, lon) {
+  try {
+    const res = await fetch(`/api/location-risk?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}`);
+    if (!res.ok) return;
+    const data = await res.json();
+
+    const w = data.weather;
+    document.getElementById("tempInput").value = w.temperature;
+    document.getElementById("humidityInput").value = w.relative_humidity;
+    document.getElementById("windInput").value = w.wind_speed;
+    document.getElementById("rainInput").value = w.rainfall;
+    document.getElementById("hotspotsNearbyInput").value = data.nearby_hotspots_15km;
+
+    syncSliderLabelsOnly();
+    updateRiskUI(data.prediction);
+
+    const banner = document.getElementById("riskLocationBanner");
+    banner.style.display = "flex";
+    document.getElementById("riskLocationText").textContent =
+      `Near ${data.nearest_hub} (${data.distance_to_hub_km} km) · ${data.nearby_hotspots_15km} fires within 15 km`;
+    document.getElementById("riskWeatherSource").textContent = data.weather_source;
+
+    switchPanelMode("predict");
+    showToast(`Evaluated risk near ${data.nearest_hub}`);
+  } catch {
+    showToast("Could not inspect location risk.");
+  }
 }
 
 /* ── ML Risk Predictor ───────────────────────────── */
-function initMLSliders() {
-  const temp = document.getElementById("tempInput");
-  const hum  = document.getElementById("humidityInput");
-  const wind = document.getElementById("windInput");
-  const rain = document.getElementById("rainInput");
+function syncSliderLabelsOnly() {
+  document.getElementById("tempValue").textContent = `${document.getElementById("tempInput").value}°C`;
+  document.getElementById("humidityValue").textContent = `${document.getElementById("humidityInput").value}%`;
+  document.getElementById("windValue").textContent = `${document.getElementById("windInput").value} km/h`;
+  document.getElementById("rainValue").textContent = `${document.getElementById("rainInput").value} mm`;
+  document.getElementById("ndviValue").textContent = Number(document.getElementById("ndviInput").value).toFixed(2);
+  document.getElementById("hotspotsNearbyValue").textContent = document.getElementById("hotspotsNearbyInput").value;
+  document.getElementById("settlementDistValue").textContent = `${document.getElementById("settlementDistInput").value} km`;
+}
 
-  const syncLabels = () => {
-    document.getElementById("tempValue").textContent     = `${temp.value}°C`;
-    document.getElementById("humidityValue").textContent = `${hum.value}%`;
-    document.getElementById("windValue").textContent     = `${wind.value} km/h`;
-    document.getElementById("rainValue").textContent     = `${rain.value} mm`;
-    evaluateRisk();
+function initMLSliders() {
+  const inputs = [
+    "tempInput", "humidityInput", "windInput", "rainInput",
+    "ndviInput", "hotspotsNearbyInput", "settlementDistInput"
+  ].map(id => document.getElementById(id));
+
+  const onSliderChange = () => {
+    syncSliderLabelsOnly();
+    clearTimeout(appState.riskDebounceTimer);
+    appState.riskDebounceTimer = setTimeout(evaluateRisk, 200);
   };
 
-  [temp, hum, wind, rain].forEach(el => el.addEventListener("input", syncLabels));
+  inputs.forEach(el => el.addEventListener("input", onSliderChange));
 
   document.querySelectorAll(".preset-chip").forEach(chip => {
     chip.addEventListener("click", () => {
       const p = PRESETS[chip.dataset.preset];
       if (!p) return;
-      temp.value = p.temp;
-      hum.value  = p.humidity;
-      wind.value = p.wind;
-      rain.value = p.rain;
-      syncLabels();
+      document.getElementById("tempInput").value = p.temp;
+      document.getElementById("humidityInput").value = p.humidity;
+      document.getElementById("windInput").value = p.wind;
+      document.getElementById("rainInput").value = p.rain;
+      syncSliderLabelsOnly();
+      evaluateRisk();
     });
   });
 }
 
 async function evaluateRisk() {
   const payload = {
-    temperature:            parseFloat(document.getElementById("tempInput").value),
-    relative_humidity:      parseFloat(document.getElementById("humidityInput").value),
-    wind_speed:             parseFloat(document.getElementById("windInput").value),
-    rainfall:               parseFloat(document.getElementById("rainInput").value),
-    ndvi:                   0.35,
-    distance_to_settlement_km: 2.5,
-    active_hotspots_nearby: 3
+    temperature: parseFloat(document.getElementById("tempInput").value),
+    relative_humidity: parseFloat(document.getElementById("humidityInput").value),
+    wind_speed: parseFloat(document.getElementById("windInput").value),
+    rainfall: parseFloat(document.getElementById("rainInput").value),
+    ndvi: parseFloat(document.getElementById("ndviInput").value),
+    active_hotspots_nearby: parseInt(document.getElementById("hotspotsNearbyInput").value, 10),
+    distance_to_settlement_km: parseFloat(document.getElementById("settlementDistInput").value)
   };
 
   try {
-    const res  = await fetch("/api/predict", {
+    const res = await fetch("/api/predict", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload)
     });
     const data = await res.json();
-
     if (res.ok && data.status === "success") {
-      document.getElementById("riskScoreNumber").textContent = data.risk_score.toFixed(2);
-      const tag = document.getElementById("riskCategoryText");
-      tag.textContent = `${data.risk_level.toUpperCase()} RISK`;
-      tag.style.color = data.risk_color;
-      document.getElementById("riskGuidanceText").textContent = data.guidance;
-
-      const f = data.contributing_factors;
-      if (f) {
-        document.getElementById("factorTemp").textContent = `${f["Temperature Impact"]}%`;
-        document.getElementById("barTemp").style.width    = `${f["Temperature Impact"]}%`;
-        document.getElementById("factorDry").textContent  = `${f["Dryness (Low Humidity)"]}%`;
-        document.getElementById("barDry").style.width     = `${f["Dryness (Low Humidity)"]}%`;
-        document.getElementById("factorWind").textContent = `${f["Wind Spread Potential"]}%`;
-        document.getElementById("barWind").style.width    = `${f["Wind Spread Potential"]}%`;
-      }
+      updateRiskUI(data);
     }
   } catch (err) {
     console.error("Prediction error:", err);
   }
 }
 
+function updateRiskUI(data) {
+  const score = Number(data.risk_score);
+  document.getElementById("riskScoreNumber").textContent = score.toFixed(2);
+  const tag = document.getElementById("riskCategoryText");
+  tag.textContent = `${data.risk_level.toUpperCase()} RISK`;
+  tag.style.color = data.risk_color;
+  document.getElementById("riskGuidanceText").textContent = data.guidance;
+
+  // Update SVG semicircular gauge (total arc length ~220)
+  const arc = document.getElementById("riskGaugeArc");
+  if (arc) {
+    const clamped = Math.max(0, Math.min(1, score));
+    arc.style.strokeDashoffset = String(220 * (1 - clamped));
+    arc.style.stroke = data.risk_color;
+  }
+
+  const f = data.contributing_factors;
+  if (f) {
+    document.getElementById("factorTemp").textContent = `${f["Temperature Impact"]}%`;
+    document.getElementById("barTemp").style.width = `${f["Temperature Impact"]}%`;
+    document.getElementById("factorDry").textContent = `${f["Dryness (Low Humidity)"]}%`;
+    document.getElementById("barDry").style.width = `${f["Dryness (Low Humidity)"]}%`;
+    document.getElementById("factorWind").textContent = `${f["Wind Spread Potential"]}%`;
+    document.getElementById("barWind").style.width = `${f["Wind Spread Potential"]}%`;
+  }
+}
+
 /* ── Test Cases Modal ────────────────────────────── */
 function initTestModal() {
-  const modal    = document.getElementById("testModal");
-  const openBtn  = document.getElementById("openTestsBtn");
+  const modal = document.getElementById("testModal");
+  const openBtn = document.getElementById("openTestsBtn");
   const closeBtn = document.getElementById("closeTestsBtn");
 
-  openBtn.addEventListener("click",  () => modal.classList.add("active"));
+  openBtn.addEventListener("click", () => modal.classList.add("active"));
   closeBtn.addEventListener("click", () => modal.classList.remove("active"));
   modal.addEventListener("click", e => { if (e.target === modal) modal.classList.remove("active"); });
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape" && modal.classList.contains("active")) {
+      modal.classList.remove("active");
+    }
+  });
 }
 
 async function fetchTestResults() {
   try {
-    const res  = await fetch("/api/test-cases");
+    const res = await fetch("/api/test-cases");
     const data = await res.json();
 
     document.getElementById("modalPassedCount").textContent = data.passed;
@@ -381,7 +779,7 @@ async function fetchTestResults() {
       <div class="modal-test-item">
         <div class="mtest-top">
           <span><strong>${tc.test_id}:</strong> ${tc.name}</span>
-          <span style="color:${tc.status === 'PASSED' ? '#10b981' : '#ef4444'};font-weight:800;">
+          <span style="color:${tc.status === "PASSED" ? "#10b981" : "#ef4444"};font-weight:800;">
             ${tc.status === "PASSED" ? "✓ PASSED" : "✗ FAILED"}
           </span>
         </div>

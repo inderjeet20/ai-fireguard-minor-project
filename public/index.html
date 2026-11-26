@@ -3,8 +3,10 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#ea580c">
   <title>FireGuard — Wildfire Risk & Safe Evacuation</title>
 
+  <link rel="manifest" href="/manifest.json">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
@@ -19,38 +21,41 @@
     <!-- Top Navigation Bar -->
     <header class="top-nav">
       <div class="nav-left">
-        <div class="app-logo">
+        <div class="app-logo" aria-hidden="true">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
             <path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 3z"></path>
           </svg>
         </div>
-        <div>
+        <div class="brand-text">
           <span class="app-title">FireGuard</span>
           <span class="app-region">Uttarakhand</span>
         </div>
       </div>
 
       <div class="nav-center">
-        <div class="live-pill">
+        <div class="live-pill" id="liveFirePill" title="NASA FIRMS VIIRS Active Fire Detections">
           <span class="pulse-dot"></span>
           <span id="activeFiresCountText">Loading satellite feed...</span>
         </div>
-        <div class="shelter-pill">
+        <div class="lookback-control" title="Satellite lookback window">
+          <select id="hotspotDaysSelect" class="lookback-select" aria-label="Satellite lookback window">
+            <option value="1">24h</option>
+            <option value="2">48h</option>
+            <option value="5" selected>5d</option>
+          </select>
+        </div>
+        <div class="shelter-pill desktop-only">
           <span class="shelter-dot"></span>
-          <span>6 Active Safe Shelters</span>
+          <span id="activeSheltersCountText">6 Safe Shelters</span>
         </div>
       </div>
 
       <div class="nav-right">
-        <div class="segmented-control" id="mapThemeSwitch">
+        <div class="segmented-control" id="mapThemeSwitch" role="group" aria-label="Map and UI theme">
           <button class="segment-btn active" data-theme="voyager">Voyager</button>
           <button class="segment-btn" data-theme="dark">Dark</button>
           <button class="segment-btn" data-theme="light">Light</button>
         </div>
-        <button id="openTestsBtn" class="btn-text">
-          <svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M9 11l3 3L22 4"></path><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path></svg>
-          Test Suite
-        </button>
       </div>
     </header>
 
@@ -58,184 +63,286 @@
     <div id="map" class="fullscreen-map"></div>
 
     <!-- Floating Side Panel -->
-    <aside class="floating-panel">
+    <aside class="floating-panel" id="floatingPanel">
 
-      <!-- Mode Tabs -->
-      <div class="panel-mode-toggle">
-        <button class="mode-tab active" data-mode="routing">
-          <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><polygon points="3 11 22 2 13 21 11 13 3 11"></polygon></svg>
-          Evacuation
-        </button>
-        <button class="mode-tab" data-mode="predict">
-          <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"></path></svg>
-          Risk Model
-        </button>
-      </div>
+      <!-- Mobile Collapse Handle -->
+      <button type="button" class="panel-collapse-handle" id="panelCollapseBtn" aria-label="Toggle control panel" aria-expanded="true">
+        <span class="handle-bar"></span>
+        <span class="handle-label">Controls</span>
+      </button>
 
-      <!-- MODE 1: Safe Evacuation Routing -->
-      <div id="modeRouting" class="panel-section active">
-
-        <div class="field-group">
-          <label class="field-label">Start Location</label>
-          <select id="routeSource" class="input-select">
-            <option value="RISHIKESH" selected>Rishikesh (Valley Base)</option>
-            <option value="DEHRADUN">Dehradun (State Hub)</option>
-            <option value="RAMNAGAR">Ramnagar (Corbett Border)</option>
-            <option value="KOTDWAR">Kotdwar (Foothills)</option>
-            <option value="CHAMBA">Chamba (Tehri Heights)</option>
-          </select>
+      <div class="panel-body" id="panelBody">
+        <!-- Mode Tabs -->
+        <div class="panel-mode-toggle" role="tablist">
+          <button class="mode-tab active" data-mode="routing" role="tab" aria-selected="true">
+            <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><polygon points="3 11 22 2 13 21 11 13 3 11"></polygon></svg>
+            Evacuation
+          </button>
+          <button class="mode-tab" data-mode="predict" role="tab" aria-selected="false">
+            <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"></path></svg>
+            Risk Model
+          </button>
         </div>
 
-        <div class="field-group">
-          <label class="field-label">Evacuation Hub</label>
-          <select id="routeDestination" class="input-select">
-            <option value="SRINAGAR" selected>Srinagar (Garhwal Hub)</option>
-            <option value="HARIDWAR">Haridwar Shelter Hub</option>
-            <option value="NAINITAL">Nainital Lake Safety</option>
-            <option value="ALMORA">Almora Relief Camp</option>
-            <option value="HALDWANI">Haldwani Sports Complex</option>
-          </select>
-        </div>
+        <!-- MODE 1: Safe Evacuation Routing -->
+        <div id="modeRouting" class="panel-section active">
 
-        <!-- Road Hazard Blockage Toggle -->
-        <div class="hazard-toggle-card" id="hazardToggleCard">
-          <div class="toggle-row">
+          <!-- GPS Nearest Shelter Triage -->
+          <button type="button" id="locateEvacuateBtn" class="btn-triage">
+            <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"></circle><path d="M12 2v4m0 12v4M2 12h4m12 0h4"></path></svg>
+            Locate Me &amp; Find Safest Shelter
+          </button>
+
+          <!-- Top-3 Nearest Shelters Triage Results -->
+          <div id="nearestSheltersCard" class="triage-card" style="display:none;">
+            <div class="triage-header">
+              <span class="triage-title">Nearest Safe Shelters</span>
+              <button type="button" id="closeTriageBtn" class="btn-mini-close" aria-label="Dismiss shelter suggestions">&times;</button>
+            </div>
+            <div id="nearestSheltersList" class="triage-list"></div>
+          </div>
+
+          <div class="route-inputs-wrap">
+            <div class="field-group">
+              <label class="field-label" for="routeSource">Start Location</label>
+              <select id="routeSource" class="input-select"></select>
+            </div>
+
+            <button type="button" id="swapRouteBtn" class="btn-swap" title="Swap origin and destination" aria-label="Swap start and destination">
+              ⇅
+            </button>
+
+            <div class="field-group">
+              <label class="field-label" for="routeDestination">Evacuation Hub</label>
+              <select id="routeDestination" class="input-select"></select>
+            </div>
+          </div>
+
+          <!-- Live Satellite Weighting Toggle -->
+          <div class="setting-row-card">
             <div class="toggle-text">
-              <span class="toggle-title">Simulate Road Blockage</span>
-              <span class="toggle-desc">NH-7 Direct River Gorge — Active Fire Zone</span>
-              <span class="toggle-status" id="toggleStatusLabel">OPEN</span>
+              <span class="toggle-title">Live Satellite Risk Weighting</span>
+              <span class="toggle-desc">Boosts road hazard near active NASA FIRMS fires</span>
             </div>
             <label class="toggle-switch">
-              <input type="checkbox" id="blockDirectGorge" value="e_rsh_dev">
+              <input type="checkbox" id="liveHotspotWeightToggle" checked>
               <span class="toggle-track"></span>
             </label>
           </div>
-        </div>
 
-        <button id="calculateRouteBtn" class="btn-action">
-          Compute Optimal Route
-        </button>
-
-        <!-- Route Result Card -->
-        <div id="routeResultsCard" class="route-summary-card" style="display:none;">
-          <div class="summary-top">
-            <span class="summary-tag" id="thesisBadge">AI Detour Recommended</span>
-            <span class="saving-metric" id="hazardReductionPill"></span>
-          </div>
-
-          <div class="metrics-grid">
-            <div class="metric-col direct-col">
-              <span class="metric-label">Direct (Shortest)</span>
-              <span class="metric-number" id="shortestDist">—</span>
-              <span class="metric-hazard" id="shortestHazard"></span>
+          <!-- Interactive Blocked Roads Manager -->
+          <div class="blocked-roads-box">
+            <div class="blocked-header">
+              <span class="field-label" style="margin:0;">Blocked Road Segments</span>
+              <button type="button" id="clearBlockedBtn" class="btn-link-sm" style="display:none;">Clear All</button>
             </div>
-            <div class="metric-col safe-col">
-              <span class="metric-label">Safest Detour (AI)</span>
-              <span class="metric-number" id="safestDist">—</span>
-              <span class="metric-hazard" id="safestHazard"></span>
+            <p class="hint-text">Click any road on the map to simulate a blockage or fire closure.</p>
+            <div id="blockedEdgesList" class="blocked-chips"></div>
+          </div>
+
+          <button type="button" id="calculateRouteBtn" class="btn-action">
+            Compute Optimal Route
+          </button>
+
+          <!-- Error / Unreachable Banner -->
+          <div id="routeErrorBanner" class="error-banner" style="display:none;" role="alert">
+            <span id="routeErrorText"></span>
+            <button type="button" id="retryRouteBtn" class="btn-retry">Retry</button>
+          </div>
+
+          <!-- Route Result Card -->
+          <div id="routeResultsCard" class="route-summary-card" style="display:none;">
+            <div class="summary-top">
+              <span class="summary-tag" id="thesisBadge">AI Safe Detour</span>
+              <span class="saving-metric" id="hazardReductionPill"></span>
+            </div>
+
+            <div class="metrics-grid">
+              <div class="metric-col direct-col">
+                <span class="metric-label">Direct (Shortest)</span>
+                <span class="metric-number" id="shortestDist">—</span>
+                <span class="metric-eta" id="shortestEta">—</span>
+                <span class="metric-hazard" id="shortestHazard"></span>
+              </div>
+              <div class="metric-col safe-col">
+                <span class="metric-label">Safest Detour (AI)</span>
+                <span class="metric-number" id="safestDist">—</span>
+                <span class="metric-eta" id="safestEta">—</span>
+                <span class="metric-hazard" id="safestHazard"></span>
+              </div>
+            </div>
+
+            <p class="thesis-note" id="thesisText"></p>
+            <div class="route-trail" id="pathNodesList"></div>
+
+            <!-- Expandable Segment-by-Segment Breakdown -->
+            <details class="segments-details" id="segmentsDetails">
+              <summary class="segments-summary">Turn-by-Turn Segment Breakdown</summary>
+              <div id="segmentBreakdown" class="segment-list"></div>
+            </details>
+
+            <!-- Share & SMS Export -->
+            <div class="route-actions-row">
+              <button type="button" id="shareRouteBtn" class="btn-secondary">
+                Share Route Link
+              </button>
+              <button type="button" id="copySmsBtn" class="btn-secondary">
+                Copy SMS Plan
+              </button>
             </div>
           </div>
-
-          <p class="thesis-note" id="thesisText"></p>
-          <div class="route-trail" id="pathNodesList"></div>
-        </div>
-      </div>
-
-      <!-- MODE 2: AI Risk Prediction -->
-      <div id="modePredict" class="panel-section">
-
-        <div class="preset-strip">
-          <button class="preset-chip" data-preset="cool_wet">Cool/Wet</button>
-          <button class="preset-chip" data-preset="normal">Normal</button>
-          <button class="preset-chip" data-preset="dry_hot">Dry/Hot</button>
-          <button class="preset-chip" data-preset="extreme">Extreme</button>
         </div>
 
-        <div class="slider-field">
-          <div class="slider-header">
-            <span>Temperature</span>
-            <span id="tempValue" class="mono-val">36°C</span>
+        <!-- MODE 2: AI Risk Prediction -->
+        <div id="modePredict" class="panel-section">
+
+          <div id="riskLocationBanner" class="location-context-banner" style="display:none;">
+            <span id="riskLocationText"></span>
+            <span id="riskWeatherSource" class="weather-source-tag"></span>
           </div>
-          <input type="range" id="tempInput" min="-10" max="50" step="0.5" value="36" class="range-input">
+
+          <div class="preset-strip">
+            <button type="button" class="preset-chip" data-preset="cool_wet">Cool/Wet</button>
+            <button type="button" class="preset-chip" data-preset="normal">Normal</button>
+            <button type="button" class="preset-chip" data-preset="dry_hot">Dry/Hot</button>
+            <button type="button" class="preset-chip" data-preset="extreme">Extreme</button>
+          </div>
+
+          <div class="slider-field">
+            <div class="slider-header">
+              <label for="tempInput">Temperature</label>
+              <span id="tempValue" class="mono-val">36°C</span>
+            </div>
+            <input type="range" id="tempInput" min="-10" max="50" step="0.5" value="36" class="range-input">
+          </div>
+
+          <div class="slider-field">
+            <div class="slider-header">
+              <label for="humidityInput">Relative Humidity</label>
+              <span id="humidityValue" class="mono-val">24%</span>
+            </div>
+            <input type="range" id="humidityInput" min="0" max="100" step="1" value="24" class="range-input">
+          </div>
+
+          <div class="slider-field">
+            <div class="slider-header">
+              <label for="windInput">Wind Speed</label>
+              <span id="windValue" class="mono-val">28 km/h</span>
+            </div>
+            <input type="range" id="windInput" min="0" max="80" step="1" value="28" class="range-input">
+          </div>
+
+          <div class="slider-field">
+            <div class="slider-header">
+              <label for="rainInput">Precipitation</label>
+              <span id="rainValue" class="mono-val">0 mm</span>
+            </div>
+            <input type="range" id="rainInput" min="0" max="100" step="1" value="0" class="range-input">
+          </div>
+
+          <!-- Advanced Fuel & Satellite Inputs -->
+          <details class="advanced-inputs-details">
+            <summary class="segments-summary">Advanced Fuel &amp; Satellite Inputs</summary>
+            <div class="advanced-inputs-body">
+              <div class="slider-field">
+                <div class="slider-header">
+                  <label for="ndviInput">Vegetation Fuel (NDVI)</label>
+                  <span id="ndviValue" class="mono-val">0.42</span>
+                </div>
+                <input type="range" id="ndviInput" min="-0.2" max="0.9" step="0.02" value="0.42" class="range-input">
+              </div>
+              <div class="slider-field">
+                <div class="slider-header">
+                  <label for="hotspotsNearbyInput">Hotspots Within 15 km</label>
+                  <span id="hotspotsNearbyValue" class="mono-val">2</span>
+                </div>
+                <input type="range" id="hotspotsNearbyInput" min="0" max="20" step="1" value="2" class="range-input">
+              </div>
+              <div class="slider-field">
+                <div class="slider-header">
+                  <label for="settlementDistInput">Distance to Settlement</label>
+                  <span id="settlementDistValue" class="mono-val">2.5 km</span>
+                </div>
+                <input type="range" id="settlementDistInput" min="0.5" max="25" step="0.5" value="2.5" class="range-input">
+              </div>
+            </div>
+          </details>
+
+          <!-- Animated SVG Semicircular Risk Gauge -->
+          <div class="risk-gauge-container">
+            <svg class="risk-gauge-svg" viewBox="0 0 180 100" aria-hidden="true">
+              <path class="gauge-bg-arc" d="M 20 88 A 70 70 0 0 1 160 88" fill="none" stroke-width="12" stroke-linecap="round"/>
+              <path id="riskGaugeArc" class="gauge-val-arc" d="M 20 88 A 70 70 0 0 1 160 88" fill="none" stroke-width="12" stroke-linecap="round" stroke-dasharray="220" stroke-dashoffset="50"/>
+            </svg>
+            <div class="risk-gauge-readout">
+              <span class="risk-score-num" id="riskScoreNumber">0.78</span>
+              <span class="risk-level-name" id="riskCategoryText">HIGH RISK</span>
+            </div>
+            <p class="risk-sub-desc" id="riskGuidanceText">Severe wildfire danger. Evacuation readiness required.</p>
+          </div>
+
+          <div class="factor-mini-bars">
+            <div class="factor-mini-row">
+              <span>Temp Factor</span>
+              <div class="bar-track"><div id="barTemp" class="bar-fill" style="width:64%"></div></div>
+              <span id="factorTemp" class="mono-val">64%</span>
+            </div>
+            <div class="factor-mini-row">
+              <span>Dryness</span>
+              <div class="bar-track"><div id="barDry" class="bar-fill" style="width:95%"></div></div>
+              <span id="factorDry" class="mono-val">95%</span>
+            </div>
+            <div class="factor-mini-row">
+              <span>Wind Spread</span>
+              <div class="bar-track"><div id="barWind" class="bar-fill" style="width:70%"></div></div>
+              <span id="factorWind" class="mono-val">70%</span>
+            </div>
+          </div>
         </div>
 
-        <div class="slider-field">
-          <div class="slider-header">
-            <span>Relative Humidity</span>
-            <span id="humidityValue" class="mono-val">24%</span>
-          </div>
-          <input type="range" id="humidityInput" min="0" max="100" step="1" value="24" class="range-input">
-        </div>
-
-        <div class="slider-field">
-          <div class="slider-header">
-            <span>Wind Speed</span>
-            <span id="windValue" class="mono-val">28 km/h</span>
-          </div>
-          <input type="range" id="windInput" min="0" max="80" step="1" value="28" class="range-input">
-        </div>
-
-        <div class="slider-field">
-          <div class="slider-header">
-            <span>Precipitation</span>
-            <span id="rainValue" class="mono-val">0 mm</span>
-          </div>
-          <input type="range" id="rainInput" min="0" max="100" step="1" value="0" class="range-input">
-        </div>
-
-        <div class="risk-gauge-container">
-          <div class="risk-gauge-badge">
-            <span class="risk-score-num" id="riskScoreNumber">0.78</span>
-            <span class="risk-level-name" id="riskCategoryText">HIGH RISK</span>
-          </div>
-          <p class="risk-sub-desc" id="riskGuidanceText">Severe wildfire danger. Evacuation readiness required.</p>
-        </div>
-
-        <div class="factor-mini-bars">
-          <div class="factor-mini-row">
-            <span>Temp Factor</span>
-            <div class="bar-track"><div id="barTemp" class="bar-fill" style="width:64%"></div></div>
-            <span id="factorTemp" class="mono-val">64%</span>
-          </div>
-          <div class="factor-mini-row">
-            <span>Dryness</span>
-            <div class="bar-track"><div id="barDry" class="bar-fill" style="width:95%"></div></div>
-            <span id="factorDry" class="mono-val">95%</span>
-          </div>
-          <div class="factor-mini-row">
-            <span>Wind Spread</span>
-            <div class="bar-track"><div id="barWind" class="bar-fill" style="width:70%"></div></div>
-            <span id="factorWind" class="mono-val">70%</span>
-          </div>
+        <!-- Subtle Footer for Offline Status & Verification Suite -->
+        <div class="panel-footer">
+          <span class="footer-tip">Tip: Click map to inspect risk</span>
+          <button type="button" id="openTestsBtn" class="btn-footer-link">
+            Verification Suite
+          </button>
         </div>
       </div>
 
     </aside>
 
-    <!-- Bottom-Right Legend + Recenter -->
+    <!-- Bottom-Right Layer Toggles + Legend + Recenter -->
     <div class="map-controls-floating">
+      <div class="layer-toggles-pill" role="group" aria-label="Map layers">
+        <button type="button" class="layer-chip active" data-layer="fires">Fires</button>
+        <button type="button" class="layer-chip active" data-layer="roads">Roads</button>
+        <button type="button" class="layer-chip active" data-layer="shelters">Shelters</button>
+      </div>
       <div class="legend-pill">
         <span class="legend-dot fire"></span> Fire
         <span class="legend-dot direct"></span> Direct
         <span class="legend-dot safe"></span> Safe
         <span class="legend-dot shelter"></span> Shelter
       </div>
-      <button id="recenterBtn" class="btn-map-control" title="Recenter">
+      <button type="button" id="recenterBtn" class="btn-map-control" title="Recenter Map" aria-label="Recenter map to Uttarakhand">
         <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><polygon points="12 8 8 12 12 16 12 8"></polygon></svg>
       </button>
     </div>
 
+    <!-- Non-blocking Toast Container -->
+    <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
   </div>
 
   <!-- Test Cases Modal -->
-  <div id="testModal" class="modal-backdrop">
+  <div id="testModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="testModalTitle">
     <div class="modal-card">
       <div class="modal-header">
         <div>
-          <h2 class="modal-title">Synopsis Verification Suite</h2>
+          <h2 class="modal-title" id="testModalTitle">Synopsis Verification Suite</h2>
           <p class="modal-desc">Automated test cases TC-01 through TC-06.</p>
         </div>
-        <button id="closeTestsBtn" class="btn-close">&times;</button>
+        <button type="button" id="closeTestsBtn" class="btn-close" aria-label="Close modal">&times;</button>
       </div>
 
       <div class="modal-stats">
@@ -245,7 +352,7 @@
       </div>
 
       <div id="modalTestList" class="modal-test-list">
-        <p style="font-size:0.78rem;color:#94a3b8;text-align:center;padding:1rem 0;">Loading test results...</p>
+        <p class="loading-muted">Loading test results...</p>
       </div>
     </div>
   </div>

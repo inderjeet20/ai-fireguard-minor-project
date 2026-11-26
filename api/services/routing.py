@@ -6,13 +6,42 @@ Supports dynamic road blockages and multi-criteria route evaluation.
 """
 
 import json
+import math
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 import networkx as nx
 
 from api.config import DATA_DIR, SAFE_DESTINATIONS
 
 ROAD_NETWORK_FILE = DATA_DIR / "road_network.json"
+
+
+def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Great-circle distance in kilometers between two WGS84 coordinates."""
+    r = 6371.0
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lon2 - lon1)
+    a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2
+    return 2 * r * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+
+def _point_to_segment_km(
+    plat: float, plon: float,
+    alat: float, alon: float,
+    blat: float, blon: float
+) -> float:
+    """Approximate minimum distance in km from point P to segment AB."""
+    cos_lat = math.cos(math.radians((alat + blat) / 2.0))
+    ax, ay = alon * cos_lat, alat
+    bx, by = blon * cos_lat, blat
+    px, py = plon * cos_lat, plat
+    dx, dy = bx - ax, by - ay
+    denom = dx * dx + dy * dy
+    t = 0.0 if denom == 0 else max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / denom))
+    proj_lon = (ax + t * dx) / (cos_lat or 1.0)
+    proj_lat = ay + t * dy
+    return haversine_km(plat, plon, proj_lat, proj_lon)
 
 class RiskAwareRouter:
     def __init__(self, risk_multiplier: float = 6.0):
@@ -36,7 +65,60 @@ class RiskAwareRouter:
             "shelters": SAFE_DESTINATIONS
         }
 
-    def build_graph(self, blocked_edges: Optional[List[str]] = None, active_hotspot_weight: float = 1.0) -> nx.Graph:
+    def find_nearest_node(self, lat: float, lon: float) -> Tuple[Dict[str, Any], float]:
+        """Snaps a coordinate to the nearest road network node and returns (node, distance_km)."""
+        best_node = None
+        best_dist = float("inf")
+        for node in self.nodes_dict.values():
+            d = haversine_km(lat, lon, node["lat"], node["lon"])
+            if d < best_dist:
+                best_dist = d
+                best_node = node
+        if best_node is None:
+            raise ValueError("Road network has no nodes.")
+        return best_node, round(best_dist, 2)
+
+    def compute_dynamic_edge_hazards(
+        self,
+        hotspots: List[Dict[str, Any]],
+        corridor_radius_km: float = 12.0
+    ) -> Dict[str, float]:
+        """
+        Computes per-edge hazard scores by combining static base_hazard with proximity
+        and Fire Radiative Power (FRP) of active satellite hotspots along each corridor.
+        """
+        dynamic: Dict[str, float] = {}
+        for edge in self.edges_list:
+            edge_id = edge["id"]
+            base_h = float(edge.get("base_hazard", 0.1))
+            u_node = self.nodes_dict.get(edge["u"])
+            v_node = self.nodes_dict.get(edge["v"])
+            if not u_node or not v_node or not hotspots:
+                dynamic[edge_id] = round(base_h, 3)
+                continue
+
+            fire_pressure = 0.0
+            for h in hotspots:
+                dist = _point_to_segment_km(
+                    h["lat"], h["lon"],
+                    u_node["lat"], u_node["lon"],
+                    v_node["lat"], v_node["lon"]
+                )
+                if dist <= corridor_radius_km:
+                    proximity_weight = 1.0 - (dist / corridor_radius_km)
+                    frp_factor = min(1.0, math.sqrt(max(0.5, float(h.get("frp", 2.0)))) / 10.0)
+                    fire_pressure += proximity_weight * (0.25 + 0.55 * frp_factor)
+
+            combined = min(0.98, max(base_h, base_h + min(0.75, fire_pressure * 0.45)))
+            dynamic[edge_id] = round(combined, 3)
+        return dynamic
+
+    def build_graph(
+        self,
+        blocked_edges: Optional[List[str]] = None,
+        active_hotspot_weight: float = 1.0,
+        dynamic_hazards: Optional[Dict[str, float]] = None
+    ) -> nx.Graph:
         """
         Builds a NetworkX graph with two edge attributes:
         1. 'length': pure road distance in km
@@ -59,7 +141,8 @@ class RiskAwareRouter:
             u = edge["u"]
             v = edge["v"]
             dist = float(edge["distance_km"])
-            hazard = float(edge.get("base_hazard", 0.1)) * active_hotspot_weight
+            raw_hazard = dynamic_hazards.get(edge_id, edge.get("base_hazard", 0.1)) if dynamic_hazards else edge.get("base_hazard", 0.1)
+            hazard = float(raw_hazard) * active_hotspot_weight
 
             # Risk-aware cost formula:
             # Cost = Distance * (1 + alpha * Risk)
@@ -82,7 +165,8 @@ class RiskAwareRouter:
         source_id: str,
         target_id: str,
         blocked_edges: Optional[List[str]] = None,
-        risk_multiplier: Optional[float] = None
+        risk_multiplier: Optional[float] = None,
+        dynamic_hazards: Optional[Dict[str, float]] = None
     ) -> Dict[str, Any]:
         """
         Computes both:
@@ -97,7 +181,7 @@ class RiskAwareRouter:
         if target_id not in self.nodes_dict:
             raise ValueError(f"Unknown destination location: {target_id}")
 
-        G = self.build_graph(blocked_edges=blocked_edges)
+        G = self.build_graph(blocked_edges=blocked_edges, dynamic_hazards=dynamic_hazards)
 
         if not nx.has_path(G, source_id, target_id):
             return {
@@ -195,5 +279,66 @@ class RiskAwareRouter:
             "coordinates": coordinates,
             "segments": segments
         }
+
+    def find_safest_shelters(
+        self,
+        source_id: Optional[str] = None,
+        lat: Optional[float] = None,
+        lon: Optional[float] = None,
+        blocked_edges: Optional[List[str]] = None,
+        dynamic_hazards: Optional[Dict[str, float]] = None,
+        top_k: int = 3
+    ) -> Dict[str, Any]:
+        """
+        Snaps GPS coordinates (if provided) to the nearest road node and ranks
+        the top reachable designated safe shelters by safety, ETA, and capacity.
+        """
+        snapped_distance_km = 0.0
+        if source_id is None:
+            if lat is None or lon is None:
+                raise ValueError("Either source_id or (lat, lon) must be provided.")
+            nearest_node, snapped_distance_km = self.find_nearest_node(lat, lon)
+            source_id = nearest_node["id"]
+        elif source_id not in self.nodes_dict:
+            raise ValueError(f"Unknown starting location: {source_id}")
+
+        G = self.build_graph(blocked_edges=blocked_edges, dynamic_hazards=dynamic_hazards)
+
+        ranked: List[Dict[str, Any]] = []
+        for shelter in SAFE_DESTINATIONS:
+            shelter_node, _ = self.find_nearest_node(shelter["lat"], shelter["lon"])
+            target_id = shelter_node["id"]
+            if target_id == source_id:
+                continue
+            if not nx.has_path(G, source_id, target_id):
+                continue
+
+            safest_nodes = nx.shortest_path(G, source=source_id, target=target_id, weight="weight")
+            summary = self._summarize_path(G, safest_nodes, f"Evacuation to {shelter['name']}")
+            ranked.append({
+                "shelter_id": shelter["id"],
+                "target_node_id": target_id,
+                "name": shelter["name"],
+                "type": shelter["type"],
+                "capacity": shelter["capacity"],
+                "average_hazard": summary["average_hazard"],
+                "total_distance_km": summary["total_distance_km"],
+                "estimated_travel_minutes": summary["estimated_travel_minutes"],
+                "safety_rating": summary["safety_rating"],
+                "badge_color": summary["badge_color"],
+                "path_names": summary["path_names"],
+                "route": summary
+            })
+
+        ranked.sort(key=lambda item: (item["average_hazard"], item["estimated_travel_minutes"], -item["capacity"]))
+
+        return {
+            "success": len(ranked) > 0,
+            "source_node": self.nodes_dict[source_id],
+            "snapped_distance_km": snapped_distance_km,
+            "shelters": ranked[:top_k],
+            "error": None if ranked else "No reachable safe shelters with current road blockages."
+        }
+
 
 router_service = RiskAwareRouter()
